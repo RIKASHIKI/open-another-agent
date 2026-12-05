@@ -68,3 +68,43 @@ In OpenCode mode, to delegate a task to Agent 2 as a **co-pilot** (Lead → Work
 
 - Agent 1 (e.g., Gemini / Claude) acts as the **Lead** (brain): it generates the plan and initiates the fix.
 - Agent 2 (e.g., opencode, if configured) acts as the **Worker** (hands): it implements the fix in the actual codebase.
+
+## OpenCode Self-Delegation (Lead & Worker are both opencode)
+
+If you use **opencode as both Agent 1 and Agent 2**, the workflow becomes a self-delegation loop:
+
+### Step 1: Configure Opencode as MCP Client (Agent 1)
+Edit `/opencode` config or run `opencode` with environment variables:
+
+```bash
+export OPENCODE_AGENT2=opencode
+export OPENCODE_AGENT2_CMDS=poll-mcp-tasks
+```
+
+Or in `opencode`'s server configuration (`~/.opencode/config.json`):
+
+```json
+{
+  "mcpServers": {
+    "bridge-agent2": {
+      "command": "opencode",
+      "env": {
+        "AGENT2_CMD": "opencode"
+      }
+    }
+  }
+}
+```
+
+### Step 2: Invoke via `/openaa` Syntax
+```bash
+/openaa opencode "Fix the bug in src/app.py"
+```
+
+### What Happens:
+1. **Opencode (Lead)** receives the request, reads src/app.py, and decides how to fix the bug.
+2. **Opencode** calls the MCP tool `fix` with the error details and file path.
+3. **MCP Server** detects `AGENT2_CMD=opencode` and spawns a new opencode process as Agent 2.
+4. **Opencode (Worker)** gets the task from `.mcp-tasks/`, reads the file, edits the code (using its own reasoning), and reports back.
+
+This enables a **chain of reasoning**: Opencode (Agent 1) designs the fix, then Opencode (Agent 2) executes it, combining the planning and execution power in a single agent.
