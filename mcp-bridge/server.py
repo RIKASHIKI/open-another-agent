@@ -2,18 +2,28 @@
 """MCP Bridge Server - jembatan Agent 1 (Lead) ke Agent 2 (Worker).
 Agnostik terhadap model: Gemini, OpenCode, Codex, Claude, dan lainnya.
 MCP 2.x API: stdio transport, add_request_handler pattern.
+
+Tools:
+- fix: Agent 2 perbaiki error. Kirim error, file, dan konteks singkat.
+- run: Jalankan perintah build/test via shell (allowlist-protected).
+- result: Ambil hasil tugas Agent 2 berdasarkan ID.
+- status: Cek status tugas Agent 2 berdasarkan ID.
+- list_agents: Scan dan daftar AI agent yang tersedia di sistem.
+- read_file: Baca isi file (untuk Agent 1 inspect).
+- edit_file: Edit file langsung (untuk Agent 2 apply fix).
+- apply_patch: Apply unified diff patch ke file (untuk Agent 2).
 """
 
 import asyncio
-import glob
 import json
 import os
 import shutil
 import subprocess
 import uuid
+from datetime import datetime
 from pathlib import Path
 
-from mcp.server import Server
+from mcp.server import Server, ServerRequestContext
 from mcp.types import (
     Tool,
     TextContent,
@@ -21,95 +31,139 @@ from mcp.types import (
     ListToolsResult,
     CallToolRequest,
     CallToolResult,
+    PaginatedRequestParams,
+    CallToolRequestParams,
 )
 import mcp.server.stdio
 
-server = Server("mcp-bridge")
-TASKS = Path(".mcp-tasks")
-TASKS.mkdir(exist_ok=True)
+from core import (
+    ALLOWED_COMMANDS,
+    is_command_allowed,
+    run_command_safe,
+    read_file_safe,
+    write_file_safe,
+    apply_patch_safe,
+    read_task,
+    write_task_atomic,
+    setup_logging,
+)
+
+logger = setup_logging("mcp-bridge.server")
+
+server = Server("open-another-agent")
+TASKS_DIR = Path(".mcp-tasks")
+TASKS_DIR.mkdir(exist_ok=True)
 
 
-def _task_path(task_id: str) -> Path:
-    return TASKS / f"{task_id}.json"
+# Tool definitions
+TOOLS = [
+    Tool(
+        name="fix",
+        description="Agent 2 perbaiki error. Kirim error, file, dan konteks singkat.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "error": {"type": "string", "description": "Pesan error lengkap"},
+                "file": {"type": "string", "description": "Path file yang error"},
+                "context": {"type": "string", "description": "Konteks tambahan (opsional)"},
+            },
+            "required": ["error", "file"],
+        },
+    ),
+    Tool(
+        name="run",
+        description="Jalankan perintah build/test via shell (allowlist-protected).",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "cmd": {"type": "string", "description": "Perintah shell"}
+            },
+            "required": ["cmd"],
+        },
+    ),
+    Tool(
+        name="result",
+        description="Ambil hasil tugas Agent 2 berdasarkan ID.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "ID tugas"}
+            },
+            "required": ["id"],
+        },
+    ),
+    Tool(
+        name="status",
+        description="Cek status tugas Agent 2 berdasarkan ID.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "ID tugas"}
+            },
+            "required": ["id"],
+        },
+    ),
+    Tool(
+        name="list_agents",
+        description="Scan dan daftar AI agent yang tersedia di sistem (gemini, codex, claude, opencode).",
+        inputSchema={
+            "type": "object",
+            "properties": {},
+        },
+    ),
+    Tool(
+        name="read_file",
+        description="Baca isi file (untuk inspeksi).",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path file"},
+                "max_bytes": {"type": "integer", "description": "Max bytes to read", "default": 50000},
+            },
+            "required": ["file"],
+        },
+    ),
+    Tool(
+        name="edit_file",
+        description="Edit/overwrite file langsung (untuk Agent 2 apply fix).",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path file"},
+                "content": {"type": "string", "description": "Konten baru file"},
+            },
+            "required": ["file", "content"],
+        },
+    ),
+    Tool(
+        name="apply_patch",
+        description="Apply unified diff patch ke file (untuk Agent 2).",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "Path file target"},
+                "patch": {"type": "string", "description": "Unified diff patch content"},
+            },
+            "required": ["file", "patch"],
+        },
+    ),
+]
 
 
-def _read_task(task_id: str) -> dict | None:
-    p = _task_path(task_id)
-    if p.exists():
-        return json.loads(p.read_text(encoding="utf-8"))
-    return None
+async def handle_list_tools(
+    ctx: ServerRequestContext, params: PaginatedRequestParams | None
+) -> ListToolsResult:
+    return ListToolsResult(tools=TOOLS)
 
 
-def _write_task(task: dict) -> None:
-    _task_path(task["id"]).write_text(
-        json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+async def handle_call_tool(
+    ctx: ServerRequestContext, params: CallToolRequestParams | None
+) -> CallToolResult:
+    if not params:
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps({"error": "no params"}))])
 
-
-async def handle_list_tools(request: ListToolsRequest) -> ListToolsResult:
-    return ListToolsResult(
-        tools=[
-            Tool(
-                name="fix",
-                description="Agent 2 perbaiki error. Kirim error, file, dan konteks singkat.",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "error": {"type": "string", "description": "Pesan error lengkap"},
-                        "file": {"type": "string", "description": "Path file yang error"},
-                        "context": {"type": "string", "description": "Konteks tambahan (opsional)"},
-                    },
-                    "required": ["error", "file"],
-                },
-            ),
-            Tool(
-                name="run",
-                description="Jalankan perintah build/test via shell.",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "cmd": {"type": "string", "description": "Perintah shell"}
-                    },
-                    "required": ["cmd"],
-                },
-            ),
-            Tool(
-                name="result",
-                description="Ambil hasil tugas Agent 2 berdasarkan ID.",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "description": "ID tugas"}
-                    },
-                    "required": ["id"],
-                },
-            ),
-            Tool(
-                name="status",
-                description="Cek status tugas Agent 2 berdasarkan ID.",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "description": "ID tugas"}
-                    },
-                    "required": ["id"],
-                },
-            ),
-            Tool(
-                name="list_agents",
-                description="Scan dan daftar AI agent yang tersedia di sistem (gemini, codex, claude, opencode).",
-                inputSchema={
-                    "type": "object",
-                    "properties": {},
-                },
-            ),
-        ]
-    )
-
-
-async def handle_call_tool(request: CallToolRequest) -> CallToolResult:
-    name = request.params.name
-    arguments = request.params.arguments or {}
+    name = params.name
+    arguments = params.arguments or {}
 
     if name == "fix":
         task_id = str(uuid.uuid4())[:8]
@@ -121,9 +175,12 @@ async def handle_call_tool(request: CallToolRequest) -> CallToolResult:
             "status": "dispatched",
             "result": None,
             "agent2_output": None,
+            "created_at": datetime.now().isoformat(),
+            "retry_count": 0,
         }
-        _write_task(task)
+        write_task_atomic(task)
 
+        # Optional: trigger Agent 2 via AGENT2_CMD env
         agent_cmd = os.environ.get("AGENT2_CMD", "")
         if agent_cmd:
             try:
@@ -152,18 +209,13 @@ async def handle_call_tool(request: CallToolRequest) -> CallToolResult:
         )
 
     if name == "run":
-        res = subprocess.run(
-            arguments.get("cmd", ""),
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        output = (res.stdout or "") + (res.stderr or "")
-        return CallToolResult(content=[TextContent(type="text", text=output[:4000])])
+        cmd = arguments.get("cmd", "")
+        code, output = run_command_safe(cmd)
+        result_text = f"Exit code: {code}\n\n{output[:4000]}"
+        return CallToolResult(content=[TextContent(type="text", text=result_text)])
 
     if name == "result":
-        task = _read_task(arguments.get("id", ""))
+        task = read_task(arguments.get("id", ""))
         if task:
             return CallToolResult(
                 content=[TextContent(type="text", text=json.dumps(task, ensure_ascii=False))]
@@ -173,7 +225,7 @@ async def handle_call_tool(request: CallToolRequest) -> CallToolResult:
         )
 
     if name == "status":
-        task = _read_task(arguments.get("id", ""))
+        task = read_task(arguments.get("id", ""))
         if task:
             return CallToolResult(
                 content=[
@@ -217,17 +269,42 @@ async def handle_call_tool(request: CallToolRequest) -> CallToolResult:
             content=[TextContent(type="text", text=json.dumps({"agents": found}, ensure_ascii=False))]
         )
 
+    if name == "read_file":
+        file_path = arguments.get("file", "")
+        max_bytes = arguments.get("max_bytes", 50000)
+        success, content = read_file_safe(file_path, max_bytes)
+        if success:
+            return CallToolResult(content=[TextContent(type="text", text=content)])
+        return CallToolResult(content=[TextContent(type="text", text=f"Error: {content}")])
+
+    if name == "edit_file":
+        file_path = arguments.get("file", "")
+        content = arguments.get("content", "")
+        success, msg = write_file_safe(file_path, content)
+        if success:
+            return CallToolResult(content=[TextContent(type="text", text=f"File written: {file_path}")])
+        return CallToolResult(content=[TextContent(type="text", text=f"Error: {msg}")])
+
+    if name == "apply_patch":
+        file_path = arguments.get("file", "")
+        patch = arguments.get("patch", "")
+        success, msg = apply_patch_safe(file_path, patch)
+        if success:
+            return CallToolResult(content=[TextContent(type="text", text=f"Patch applied: {file_path}")])
+        return CallToolResult(content=[TextContent(type="text", text=f"Error applying patch: {msg}")])
+
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps({"error": "unknown tool"}))]
     )
 
 
 # Register handlers (MCP 2.x pattern)
-server.add_request_handler("tools/list", ListToolsRequest, handle_list_tools)
-server.add_request_handler("tools/call", CallToolRequest, handle_call_tool)
+server.add_request_handler("tools/list", PaginatedRequestParams, handle_list_tools)
+server.add_request_handler("tools/call", CallToolRequestParams, handle_call_tool)
 
 
 async def main():
+    logger.info("Starting MCP Bridge Server (open-another-agent)")
     async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream, write_stream, server.create_initialization_options()

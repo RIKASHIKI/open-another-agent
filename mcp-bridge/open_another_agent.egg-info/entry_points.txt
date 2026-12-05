@@ -1,0 +1,3 @@
+[console_scripts]
+oaa = oaa:main
+oaa-worker = worker:main
