@@ -9,12 +9,18 @@ Worker akan:
 2. Tandai 'in_progress'
 3. Jalankan perbaikan nyata: baca file, analyze error, generate patch, apply, test
 4. Tandai 'completed' dengan hasil (diff, test output, status)
+
+Mode AI Agent:
+- Set AI_AGENT env var to "opencode", "claude", "gemini", "codex" to use AI for fixing
+- Default: heuristic fixes only (no AI)
 """
 
+import atexit
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 import traceback
 from datetime import datetime
@@ -41,11 +47,111 @@ POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "3"))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_BACKOFF = int(os.environ.get("RETRY_BACKOFF", "5"))  # seconds
 
+# AI Agent configuration
+AI_AGENT = os.environ.get("AI_AGENT", "").lower()  # opencode, claude, gemini, codex
+WORKER_LOCK_FILE = Path(".mcp-tasks/worker.lock")
+
+
+def cleanup_lock():
+    """Clean up worker lock file on exit."""
+    try:
+        if WORKER_LOCK_FILE.exists():
+            WORKER_LOCK_FILE.unlink()
+    except Exception:
+        pass
+
+
+atexit.register(cleanup_lock)
+
+
+def call_ai_agent_for_fix(task: dict, file_content: str) -> dict | None:
+    """Call external AI agent (opencode, claude, gemini, codex) to generate fix."""
+    if not AI_AGENT:
+        return None
+    
+    error = task.get("error", "")
+    file_path = task.get("file", "")
+    context = task.get("context", "")
+    
+    # Build prompt for AI agent
+    prompt = f"""You are Agent 2 (Worker) in an MCP Bridge system. Fix the following error.
+
+Error: {error}
+File: {file_path}
+Context: {context}
+
+Current file content:
+```
+{file_content[:3000]}
+```
+
+Generate a fix as a JSON response with this exact format:
+{{
+    "patch": "unified diff patch (or empty string)",
+    "explanation": "brief explanation of the fix",
+    "commands": ["list of shell commands to run (pip install, etc.)"]
+}}
+
+Only output the JSON, no extra text. Use allowlisted commands only: python, pip, npm, git, pytest, etc.
+"""
+    
+    try:
+        if AI_AGENT == "opencode":
+            # opencode doesn't have a simple CLI for this, use stdin
+            result = subprocess.run(
+                ["opencode", "run", "--print"],
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        elif AI_AGENT == "claude":
+            # claude CLI
+            result = subprocess.run(
+                ["claude", "-p", prompt],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        elif AI_AGENT == "gemini":
+            # gemini CLI
+            result = subprocess.run(
+                ["gemini", "-p", prompt],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        elif AI_AGENT == "codex":
+            # codex CLI
+            result = subprocess.run(
+                ["codex", "exec", prompt],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        else:
+            return None
+        
+        if result.returncode == 0 and result.stdout.strip():
+            # Try to parse JSON from output
+            output = result.stdout.strip()
+            # Extract JSON from possible markdown code blocks
+            if "```json" in output:
+                output = output.split("```json")[1].split("```")[0].strip()
+            elif "```" in output:
+                output = output.split("```")[1].split("```")[0].strip()
+            
+            return json.loads(output)
+    except Exception as e:
+        logger.warning(f"AI agent {AI_AGENT} failed: {e}")
+    
+    return None
+
 
 def analyze_error_and_generate_fix(task: dict) -> dict:
     """
     Analyze error and generate fix.
-    Returns: {"patch": str, "explanation": str, "commands": [str]}
+    Returns: {"patch": str, "explanation": str, "commands": [str], "confidence": float}
     """
     error = task.get("error", "")
     file_path = task.get("file", "")
@@ -56,18 +162,51 @@ def analyze_error_and_generate_fix(task: dict) -> dict:
     if not success:
         content = ""
 
+    # First, try heuristic fixes (no token cost)
+    heuristic_result = _generate_heuristic_fix(task, content)
+    
+    # If heuristic has high confidence, use it
+    if heuristic_result.get("confidence", 0) >= 0.7:
+        return heuristic_result
+    
+    # Otherwise, try AI agent if configured (token cost)
+    if AI_AGENT:
+        ai_result = call_ai_agent_for_fix(task, content)
+        if ai_result and (ai_result.get("patch") or ai_result.get("commands")):
+            logger.info(f"Using AI agent ({AI_AGENT}) for fix (heuristic confidence: {heuristic_result.get('confidence', 0):.1f})")
+            return {
+                "patch": ai_result.get("patch", ""),
+                "explanation": ai_result.get("explanation", "AI-generated fix"),
+                "commands": ai_result.get("commands", []),
+                "analysis": f"AI agent {AI_AGENT} generated fix",
+                "confidence": 0.9
+            }
+        else:
+            logger.warning(f"AI agent {AI_AGENT} returned no usable fix, using heuristic fallback")
+    
+    # Return heuristic result even with low confidence
+    return heuristic_result
+
+
+def _generate_heuristic_fix(task: dict, content: str) -> dict:
+    """Generate fix using only heuristic patterns (no AI, no token cost)."""
+    error = task.get("error", "")
+    file_path = task.get("file", "")
+    context = task.get("context", "")
+
     # Simple heuristic fixes based on error patterns
     fixes = []
 
     # Pattern 1: ModuleNotFoundError / ImportError
     if "ModuleNotFoundError" in error or "ImportError" in error:
         # Match both quoted and unquoted module names
+        # Handle formats: "ModuleNotFoundError: No module named 'xxx'", "ModuleNotFoundError: xxx", "ImportError: cannot import name 'xxx'"
         match = re.search(
-            r"(?:ModuleNotFoundError|ImportError):\s*(?:No module named\s+['\"]?([^'\"]+)['\"]?|cannot import name\s+['\"]([^'\"]+)['\"]|from\s+['\"]([^'\"]+)['\"])",
+            r"(?:ModuleNotFoundError|ImportError):\s*(?:No module named\s+['\"]?([^'\"]+)['\"]?|cannot import name\s+['\"]([^'\"]+)['\"]|from\s+['\"]([^'\"]+)['\"]|([A-Za-z_][A-Za-z0-9_]*))",
             error,
         )
         if match:
-            missing_module = match.group(1) or match.group(2) or match.group(3)
+            missing_module = match.group(1) or match.group(2) or match.group(3) or match.group(4)
             # Try to infer install command
             if "requirements.txt" in context or Path("requirements.txt").exists():
                 fixes.append({
@@ -113,30 +252,90 @@ def analyze_error_and_generate_fix(task: dict) -> dict:
             "explanation": "Attempt to fix type error"
         })
 
+    # Pattern 5: FileNotFoundError / FileNotExists
+    if "FileNotFoundError" in error or "No such file" in error:
+        match = re.search(r"['\"]([^'\"]+)['\"]", error)
+        if match:
+            missing_file = match.group(1)
+            fixes.append({
+                "type": "command",
+                "cmd": f"mkdir -p $(dirname {missing_file}) && touch {missing_file}",
+                "explanation": f"Create missing file: {missing_file}"
+            })
+
+    # Pattern 6: PermissionError
+    if "PermissionError" in error or "Permission denied" in error:
+        match = re.search(r"['\"]([^'\"]+)['\"]", error)
+        target = match.group(1) if match else file_path
+        fixes.append({
+            "type": "command",
+            "cmd": f"chmod +x {target}",
+            "explanation": f"Fix permissions for: {target}"
+        })
+
+    # Pattern 7: IndexError / KeyError - add bounds checking
+    if "IndexError" in error or "KeyError" in error:
+        fixes.append({
+            "type": "patch",
+            "patch": generate_bounds_check_patch(file_path, content, error),
+            "explanation": "Add bounds/key checking to prevent IndexError/KeyError"
+        })
+
+    # Pattern 8: Circular import
+    if "circular import" in error.lower() or "CircularImportError" in error:
+        fixes.append({
+            "type": "patch",
+            "patch": generate_circular_import_fix(file_path, content),
+            "explanation": "Attempt to fix circular import by moving imports inside functions"
+        })
+
+    # Pattern 9: IndentationError (specific)
+    if "IndentationError" in error or "unexpected indent" in error or "unindent" in error:
+        fixes.append({
+            "type": "patch",
+            "patch": generate_indentation_fix_patch(file_path, content, error),
+            "explanation": "Fix indentation error"
+        })
+
+    # Pattern 10: UnboundLocalError / local variable referenced before assignment
+    if "UnboundLocalError" in error or "referenced before assignment" in error:
+        fixes.append({
+            "type": "patch",
+            "patch": generate_unbound_local_fix(file_path, content, error),
+            "explanation": "Fix variable referenced before assignment"
+        })
+
+    # Calculate confidence for heuristic fixes
+    heuristic_confidence = len(fixes) > 0
+    
     # If no specific fix, return a generic analysis
     if not fixes:
         return {
             "patch": "",
             "explanation": f"No automatic fix pattern matched for error: {error[:200]}",
             "commands": [],
-            "analysis": f"Error: {error}\nFile: {file_path}\nContext: {context}\nFile content (first 2000 chars):\n{content[:2000]}"
+            "analysis": f"Error: {error}\nFile: {file_path}\nContext: {context}\nFile content (first 2000 chars):\n{content[:2000]}",
+            "confidence": 0.0
         }
 
-    # Return first applicable fix
+    # Return first applicable fix with confidence
     fix = fixes[0]
+    confidence = 0.8 if fix["type"] == "command" else 0.6
     if fix["type"] == "command":
         return {
             "patch": "",
             "explanation": fix["explanation"],
             "commands": [fix["cmd"]],
-            "analysis": ""
+            "analysis": "",
+            "confidence": confidence
         }
     else:
         return {
             "patch": fix["patch"],
             "explanation": fix["explanation"],
             "commands": [],
-            "analysis": ""
+            "analysis": "",
+            "confidence": confidence
         }
 
 
@@ -254,6 +453,152 @@ def generate_type_fix_patch(file_path: str, content: str, error: str) -> str:
     return ""
 
 
+def generate_bounds_check_patch(file_path: str, content: str, error: str) -> str:
+    """Generate patch for IndexError/KeyError - add bounds checking."""
+    lines = content.splitlines(keepends=True)
+    rel_path = get_git_relative_path(file_path)
+    file_ends_with_newline = content.endswith('\n')
+    
+    # Try to find line number from error
+    line_match = re.search(r"line (\d+)", error)
+    line_no = int(line_match.group(1)) - 1 if line_match else None
+    
+    if line_no is not None and 0 <= line_no < len(lines):
+        line = lines[line_no]
+        stripped = line.strip()
+        
+        # IndexError: list index out of range -> add len() check
+        if "IndexError" in error and "[" in line and "]" in line:
+            # Extract variable being indexed
+            import re
+            idx_match = re.search(r"(\w+)\s*\[", line)
+            if idx_match:
+                var = idx_match.group(1)
+                indent = len(line) - len(line.lstrip())
+                fixed = " " * indent + f"if len({var}) > 0:\n" + " " * (indent + 4) + line.lstrip()
+                patch_lines = [
+                    f"--- a/{rel_path}",
+                    f"+++ b/{rel_path}",
+                    f"@@ -{line_no+1},1 +{line_no+1},2 @@",
+                    f"-{line.rstrip()}",
+                    f"+{fixed.rstrip()}"
+                ]
+                if not file_ends_with_newline:
+                    patch_lines.append("\\ No newline at end of file")
+                return "\n".join(patch_lines) + "\n"
+        
+        # KeyError -> add .get() or 'in' check
+        if "KeyError" in error and "[" in line and "]" in line:
+            idx_match = re.search(r"(\w+)\s*\[", line)
+            if idx_match:
+                var = idx_match.group(1)
+                # Try to extract key
+                key_match = re.search(r"\[([^\]]+)\]", line)
+                if key_match:
+                    key = key_match.group(1)
+                    indent = len(line) - len(line.lstrip())
+                    fixed = " " * indent + f"if {key} in {var}:\n" + " " * (indent + 4) + line.lstrip()
+                    patch_lines = [
+                        f"--- a/{rel_path}",
+                        f"+++ b/{rel_path}",
+                        f"@@ -{line_no+1},1 +{line_no+1},2 @@",
+                        f"-{line.rstrip()}",
+                        f"+{fixed.rstrip()}"
+                    ]
+                    if not file_ends_with_newline:
+                        patch_lines.append("\\ No newline at end of file")
+                    return "\n".join(patch_lines) + "\n"
+    return ""
+
+
+def generate_circular_import_fix(file_path: str, content: str) -> str:
+    """Generate patch to fix circular imports by moving imports inside functions."""
+    lines = content.splitlines(keepends=True)
+    rel_path = get_git_relative_path(file_path)
+    file_ends_with_newline = content.endswith('\n')
+    
+    # Find top-level imports that could be moved inside functions
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("import ") or stripped.startswith("from "):
+            # Check if this import is used inside a function
+            # For now, just comment it out and add inside first function
+            # This is a placeholder - real fix needs more analysis
+            pass
+    return ""
+
+
+def generate_indentation_fix_patch(file_path: str, content: str, error: str) -> str:
+    """Generate patch for indentation errors."""
+    lines = content.splitlines(keepends=True)
+    rel_path = get_git_relative_path(file_path)
+    file_ends_with_newline = content.endswith('\n')
+    
+    # Try to find line number from error
+    line_match = re.search(r"line (\d+)", error)
+    line_no = int(line_match.group(1)) - 1 if line_match else None
+    
+    if line_no is not None and 0 <= line_no < len(lines):
+        line = lines[line_no]
+        stripped = line.strip()
+        
+        if "unexpected indent" in error:
+            # Remove extra indentation
+            fixed = line.lstrip()
+            if not fixed:  # Empty line
+                return ""
+        elif "unindent" in error or "expected an indented block" in error:
+            # Add indentation (4 spaces)
+            fixed = "    " + line.lstrip()
+        else:
+            return ""
+        
+        if fixed != line:
+            patch_lines = [
+                f"--- a/{rel_path}",
+                f"+++ b/{rel_path}",
+                f"@@ -{line_no+1},1 +{line_no+1},1 @@",
+                f"-{line.rstrip()}",
+                f"+{fixed.rstrip()}"
+            ]
+            if not file_ends_with_newline:
+                patch_lines.append("\\ No newline at end of file")
+            return "\n".join(patch_lines) + "\n"
+    return ""
+
+
+def generate_unbound_local_fix(file_path: str, content: str, error: str) -> str:
+    """Generate patch for UnboundLocalError - initialize variable before use."""
+    # Extract variable name
+    match = re.search(r"local variable '(\w+)' referenced before assignment", error)
+    if not match:
+        return ""
+    
+    var_name = match.group(1)
+    lines = content.splitlines(keepends=True)
+    rel_path = get_git_relative_path(file_path)
+    file_ends_with_newline = content.endswith('\n')
+    
+    # Find function definition and add initialization at start
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("def "):
+            # Add initialization after function definition
+            indent = len(line) - len(line.lstrip()) + 4
+            fixed = " " * indent + f"{var_name} = None\n" + line
+            patch_lines = [
+                f"--- a/{rel_path}",
+                f"+++ b/{rel_path}",
+                f"@@ -{i+1},1 +{i+1},2 @@",
+                f"-{line.rstrip()}",
+                f"+{fixed.rstrip()}"
+            ]
+            if not file_ends_with_newline:
+                patch_lines.append("\\ No newline at end of file")
+            return "\n".join(patch_lines) + "\n"
+    return ""
+
+
 def fix_task(task: dict) -> dict:
     """
     Logika perbaikan nyata.
@@ -365,11 +710,27 @@ def fix_task(task: dict) -> dict:
 
 
 def main():
+    # Create lock file
+    WORKER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    WORKER_LOCK_FILE.write_text(str(os.getpid()))
+    
     logger.info("Starting Worker Agent 2")
     logger.info(f"Poll interval: {POLL_INTERVAL}s, Max retries: {MAX_RETRIES}, Retry backoff: {RETRY_BACKOFF}s")
     logger.info(f"Tasks dir: {Path('.mcp-tasks').absolute()}")
     logger.info(f"Allowed commands: {', '.join(sorted(ALLOWED_COMMANDS))}")
+    if AI_AGENT:
+        logger.info(f"AI Agent: {AI_AGENT}")
     logger.info("-" * 60)
+
+    # Handle graceful shutdown
+    import signal
+    def signal_handler(signum, frame):
+        logger.info("Shutting down worker...")
+        cleanup_lock()
+        sys.exit(0)
+    
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
 
     while True:
         for path in list_dispatched_tasks():

@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -180,17 +181,54 @@ async def handle_call_tool(
         }
         write_task_atomic(task)
 
-        # Optional: trigger Agent 2 via AGENT2_CMD env
-        agent_cmd = os.environ.get("AGENT2_CMD", "")
+        # AGENT2_CMD or AI_AGENT to spawn Agent 2 worker / external AI agent
+        agent_cmd = os.environ.get("AGENT2_CMD", "worker")
         if agent_cmd:
             try:
-                subprocess.run(
-                    [agent_cmd, f"fix {arguments.get('file','')}: {arguments.get('error','')}"],
-                    cwd=os.getcwd(),
-                    timeout=30,
-                )
-            except Exception:
-                pass
+                if agent_cmd == "worker":
+                    lock_file = Path(".mcp-tasks/worker.lock")
+                    # Check if worker lock exists and process is actually running
+                    running = False
+                    if lock_file.exists():
+                        try:
+                            pid = int(lock_file.read_text().strip())
+                            # Check if pid is alive on Windows/Unix
+                            import subprocess
+                            if os.name == "nt":
+                                res = subprocess.run(["tasklist", "/fi", f"pid eq {pid}"], capture_output=True, text=True)
+                                if str(pid) in res.stdout:
+                                    running = True
+                            else:
+                                os.kill(pid, 0)
+                                running = True
+                        except Exception:
+                            running = False
+
+                    if not running:
+                        lock_file.parent.mkdir(parents=True, exist_ok=True)
+                        # Spawn worker.py in detached background process
+                        env = dict(os.environ)
+                        subprocess.Popen(
+                            [sys.executable, "worker.py"],
+                            cwd=os.getcwd(),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                            start_new_session=True if os.name != "nt" else False,
+                            env=env
+                        )
+                else:
+                    # External Agent (opencode, claude, gemini, etc.)
+                    subprocess.Popen(
+                        [agent_cmd, "run", f"Tugas MCP Bridge baru: Perbaiki error '{task['error']}' di file '{task['file']}'. Konteks: {task['context']}. Baca folder .mcp-tasks dan selesaikan tugas ID {task_id}"],
+                        cwd=os.getcwd(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                        start_new_session=True if os.name != "nt" else False,
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to trigger Agent 2: {e}")
 
         return CallToolResult(
             content=[
