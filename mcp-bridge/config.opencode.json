@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "bridge-agent2": {
+      "command": "python",
+      "args": ["mcp-bridge/server.py"],
+      "env": {
+        "AGENT2_CMD": "",
+        "POLL_INTERVAL": "3"
+      }
+    }
+  }
+}

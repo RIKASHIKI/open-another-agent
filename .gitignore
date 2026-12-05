@@ -1,0 +1,3 @@
+.mcp-tasks/
+__pycache__/
+*.pyc
