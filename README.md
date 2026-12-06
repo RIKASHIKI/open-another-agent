@@ -10,20 +10,31 @@ The system divides responsibilities between **Agent 1 (Lead / Brain)** and **Age
 - **Gemini** (Google AI)
 - **Claude** (Anthropic)
 - **OpenCode** (Local/Cloud Lead Agent)
-- **Codex / Other LLM**
+- **Codex** (OpenAI)
+- **Antigravity** (Google, `agy` CLI)
+- **Cursor, Aider, Qwen Code**, dan agen lainnya
 - **Role**: Receives user instructions, plans architecture, analyzes problems at a higher level, and delegates technical work to Agent 2 through an MCP `fix` tool call.
 
 ### 🦾 Agent 2 (Worker / Hands) - Supported:
-- **OpenCode** (`opencode`)
-- **Claude CLI** (`claude`)
-- **Gemini CLI** (`gemini`)
-- **Codex CLI** (`codex`)
+- **OpenCode** (`opencode run ...`)
+- **Claude CLI** (`claude -p ...`)
+- **Gemini CLI** (`gemini -p ...`)
+- **Codex CLI** (`codex exec ...`)
+- **Antigravity CLI** (`agy -p ...`)
+- **Cursor Agent** (`cursor-agent -p ...`)
+- **Aider** (`aider --message ...`)
+- **Qwen Code** (`qwen -p ...`)
 - **Local Python Worker** (`worker.py` with heuristic engine & AI fallback)
 - **Role**: Executes tasks physically in the workspace: reads the target file, applies a code patch (diff), runs an allowlisted command (pytest, npm, git, pip), and validates the results.
 
+Semua agen di atas terdaftar di **`mcp-bridge/agents.py`**. Untuk menambah agen
+kompleks baru, cukup tambahkan satu entri di `AGENTS` di file itu — server
+(dispatch Agent 2) dan worker (AI fallback) otomatis mengikutinya. `AGENT2_CMD`
+juga menerima executable bebas (fallback generik: `<exe> run <prompt>`).
+
 ## Key Features
 
-- **Model & Agent Agnostic**: Supports OpenCode, Claude, Gemini, Codex, or a local Python worker.
+- **Model & Agent Agnostic**: Supports OpenCode, Claude, Gemini, Codex, Antigravity (`agy`), Cursor, Aider, Qwen, or a local Python worker — see `mcp-bridge/agents.py`.
 - **Auto-Spawn Worker**: The server automatically starts a background worker process when a new task arrives and there isn’t one running.
 - **Sandbox Defense**: Strict path validation (prevents *path traversal*) and a safe shell command allowlist (python, pytest, git, npm, pip, etc.).
 - **Token Savings**: A smart local heuristic engine handles many common errors locally—without paying for an external LLM call.

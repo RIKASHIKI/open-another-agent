@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "bridge-agent2": {
+      "command": "python",
+      "args": ["mcp-bridge/server.py"],
+      "env": {
+        "AGENT2_CMD": "antigravity",
+        "POLL_INTERVAL": "3",
+        "MAX_RETRIES": "3",
+        "RETRY_BACKOFF": "5"
+      }
+    }
+  }
+}

@@ -17,7 +17,6 @@ Tools:
 import asyncio
 import json
 import os
-import shutil
 import subprocess
 import sys
 import uuid
@@ -37,6 +36,7 @@ from mcp.types import (
 )
 import mcp.server.stdio
 
+from agents import make_dispatch_args, list_available_agents
 from core import (
     ALLOWED_COMMANDS,
     is_command_allowed,
@@ -107,7 +107,7 @@ TOOLS = [
     ),
     Tool(
         name="list_agents",
-        description="Scan dan daftar AI agent yang tersedia di sistem (gemini, codex, claude, opencode).",
+        description="Scan dan daftar AI agent yang tersedia di sistem (gemini, codex, claude, opencode, antigravity, cursor, aider, qwen).",
         inputSchema={
             "type": "object",
             "properties": {},
@@ -183,6 +183,8 @@ async def handle_call_tool(
         write_task_atomic(task)
 
         # AGENT2_CMD or AI_AGENT to spawn Agent 2 worker / external AI agent
+        # Nilai bisa: "worker", nama agen terdaftar (opencode/claude/gemini/codex/
+        # antigravity/cursor/aider/qwen), atau executable bebas.
         agent_cmd = os.environ.get("AGENT2_CMD", "worker")
         if agent_cmd:
             try:
@@ -218,10 +220,18 @@ async def handle_call_tool(
                             env=env
                         )
                 else:
-                    # External Agent (opencode, claude, gemini, etc.)
+                    # External Agent (opencode, claude, gemini, codex, antigravity, dll.)
                     tasks_dir_str = str(TASKS_DIR.absolute()).replace("\\", "/")
+                    argv = make_dispatch_args(
+                        agent_cmd,
+                        task_id,
+                        task["error"],
+                        task["file"],
+                        task["context"],
+                        tasks_dir_str,
+                    )
                     subprocess.Popen(
-                        [agent_cmd, "run", f"Tugas MCP Bridge baru: Perbaiki error '{task['error']}' di file '{task['file']}'. Konteks: {task['context']}. Baca folder {tasks_dir_str} dan selesaikan tugas ID {task_id}"],
+                        argv,
                         cwd=os.getcwd(),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -281,29 +291,7 @@ async def handle_call_tool(
         )
 
     if name == "list_agents":
-        candidates = [
-            ("gemini", "gemini"),
-            ("codex", "codex"),
-            ("claude", "claude"),
-            ("opencode", "opencode"),
-        ]
-        found = []
-        for name_cmd, exe in candidates:
-            path = shutil.which(exe)
-            if path:
-                found.append({"name": name_cmd, "path": path})
-        # Scan juga di direktori umum Node global Windows
-        extra_dirs = [
-            os.path.expandvars(r"%USERPROFILE%\nodejs_global"),
-            os.path.expandvars(r"%LOCALAPPDATA%\Programs"),
-        ]
-        for d in extra_dirs:
-            if not d or not os.path.isdir(d):
-                continue
-            for exe in ["gemini.cmd", "gemini.ps1", "codex.cmd", "claude.cmd", "opencode.cmd", "opencode.ps1"]:
-                p = os.path.join(d, exe)
-                if os.path.isfile(p) and not any(f["name"] == exe.split(".")[0] for f in found):
-                    found.append({"name": exe.split(".")[0], "path": p})
+        found = list_available_agents()
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps({"agents": found}, ensure_ascii=False))]
         )

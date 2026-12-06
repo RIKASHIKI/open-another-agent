@@ -304,9 +304,10 @@ class TestHandleCallToolListAgents:
         params.name = "list_agents"
         params.arguments = {}
 
-        with patch("server.shutil.which") as mock_which:
+        with patch("agents.shutil.which") as mock_which:
             mock_which.return_value = "/usr/bin/python"
-            result = await handle_call_tool(ctx, params)
+            with patch("agents.find_agent_path", side_effect=lambda name: "/usr/bin/" + name):
+                result = await handle_call_tool(ctx, params)
 
         response = json.loads(result.content[0].text)
         assert "agents" in response

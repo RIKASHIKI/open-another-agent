@@ -11,7 +11,8 @@ Worker akan:
 4. Tandai 'completed' dengan hasil (diff, test output, status)
 
 Mode AI Agent:
-- Set AI_AGENT env var to "opencode", "claude", "gemini", "codex" to use AI for fixing
+- Set AI_AGENT env var to any agent in agents.py ("opencode", "claude", "gemini",
+  "codex", "antigravity", "cursor", "aider", "qwen") to use AI for fixing
 - Default: heuristic fixes only (no AI)
 """
 
@@ -26,6 +27,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+from agents import AGENTS
 from core import (
     ALLOWED_COMMANDS,
     is_command_allowed,
@@ -49,8 +51,9 @@ POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "3"))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_BACKOFF = int(os.environ.get("RETRY_BACKOFF", "5"))  # seconds
 
-# AI Agent configuration
-AI_AGENT = os.environ.get("AI_AGENT", "").lower()  # opencode, claude, gemini, codex
+# AI Agent configuration: nama agen terdaftar di agents.py (opencode, claude,
+# gemini, codex, antigravity, cursor, aider, qwen). Default: heuristic only.
+AI_AGENT = os.environ.get("AI_AGENT", "").lower()
 
 
 def get_worker_lock_file() -> Path:
@@ -110,35 +113,13 @@ Only output the JSON, no extra text. Use allowlisted commands only: python, pip,
 """
     
     try:
-        if AI_AGENT == "opencode":
-            # opencode doesn't have a simple CLI for this, use stdin
+        # Semua agen terdaftar di agents.py memakai pola CLI non-interaktif
+        # yang sama: <exe> [flags] <prompt>
+        agent_key = AI_AGENT if AI_AGENT in AGENTS else None
+        if agent_key:
+            argv = AGENTS[agent_key]["call_args"](prompt)
             result = subprocess.run(
-                ["opencode", "run", "--print"],
-                input=prompt,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        elif AI_AGENT == "claude":
-            # claude CLI
-            result = subprocess.run(
-                ["claude", "-p", prompt],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        elif AI_AGENT == "gemini":
-            # gemini CLI
-            result = subprocess.run(
-                ["gemini", "-p", prompt],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        elif AI_AGENT == "codex":
-            # codex CLI
-            result = subprocess.run(
-                ["codex", "exec", prompt],
+                argv,
                 capture_output=True,
                 text=True,
                 timeout=60,
