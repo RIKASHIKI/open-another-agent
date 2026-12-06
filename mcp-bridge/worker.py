@@ -41,15 +41,20 @@ from core import (
     setup_logging,
     detect_test_commands,
     get_git_relative_path,
+    recover_stale_tasks,
+    STALE_TASK_TIMEOUT,
     TASKS_DIR,
     get_tasks_dir,
 )
 
-logger = setup_logging("mcp-bridge.worker")
+logger = setup_logging("open-another-agent.worker")
 
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "3"))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_BACKOFF = int(os.environ.get("RETRY_BACKOFF", "5"))  # seconds
+# Timeout ketat per pemanggilan CLI agent (detik). Satu task hang tidak boleh
+# menahan antrean lebih lama dari ini.
+CLI_AGENT_TIMEOUT = int(os.environ.get("CLI_AGENT_TIMEOUT", "120"))
 
 # AI Agent configuration: nama agen terdaftar di agents.py (opencode, claude,
 # gemini, codex, antigravity, cursor, aider, qwen). Default: heuristic only.
@@ -89,11 +94,15 @@ def call_ai_agent_for_fix(task: dict, file_content: str) -> dict | None:
     error = task.get("error", "")
     file_path = task.get("file", "")
     context = task.get("context", "")
-    
-    # Build prompt for AI agent
-    prompt = f"""You are Agent 2 (Worker) in an MCP Bridge system. Fix the following error.
+    instruction = task.get("instruction", "")
 
-Error: {error}
+    # Tugas umum: instruksi jadi inti prompt; bug-fix: error jadi inti prompt.
+    core_request = instruction or error
+
+    # Build prompt for AI agent
+    prompt = f"""You are Agent 2 (Worker) in an MCP Bridge system. Complete the following task.
+
+Task: {core_request}
 File: {file_path}
 Context: {context}
 
@@ -102,10 +111,10 @@ Current file content:
 {file_content[:3000]}
 ```
 
-Generate a fix as a JSON response with this exact format:
+Generate a response as a JSON with this exact format:
 {{
     "patch": "unified diff patch (or empty string)",
-    "explanation": "brief explanation of the fix",
+    "explanation": "brief explanation of the fix or the answer to the task",
     "commands": ["list of shell commands to run (pip install, etc.)"]
 }}
 
@@ -114,16 +123,21 @@ Only output the JSON, no extra text. Use allowlisted commands only: python, pip,
     
     try:
         # Semua agen terdaftar di agents.py memakai pola CLI non-interaktif
-        # yang sama: <exe> [flags] <prompt>
+        # yang sama: <exe> [flags] <prompt>. Timeout ketat per pemanggilan:
+        # CLI yang hang dihentikan setelah CLI_AGENT_TIMEOUT detik.
         agent_key = AI_AGENT if AI_AGENT in AGENTS else None
         if agent_key:
             argv = AGENTS[agent_key]["call_args"](prompt)
-            result = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
+            try:
+                result = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=CLI_AGENT_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning(f"AI agent {AI_AGENT} timed out after {CLI_AGENT_TIMEOUT}s")
+                return None
         else:
             return None
         
@@ -156,6 +170,27 @@ def analyze_error_and_generate_fix(task: dict) -> dict:
     success, content = read_file_safe(file_path)
     if not success:
         content = ""
+
+    # Tugas umum (ask/delegate) bukan bug-fix: langsung ke AI agent.
+    if task.get("type") in ("ask", "delegate"):
+        if AI_AGENT:
+            ai_result = call_ai_agent_for_fix(task, content)
+            if ai_result and (ai_result.get("patch") or ai_result.get("commands")):
+                return {
+                    "patch": ai_result.get("patch", ""),
+                    "explanation": ai_result.get("explanation", "AI-generated result"),
+                    "commands": ai_result.get("commands", []),
+                    "analysis": f"AI agent {AI_AGENT} result",
+                    "confidence": 0.9,
+                }
+        # Tanpa AI: kembalikan analisis konten agar Lead tetap dapat jawaban.
+        return {
+            "patch": "",
+            "explanation": task.get("instruction", "General task (no AI agent configured)"),
+            "commands": [],
+            "analysis": f"Instruction: {task.get('instruction', '')}\nFile: {file_path}\nContext: {context}\nFile content (first 2000 chars):\n{content[:2000]}",
+            "confidence": 0.0,
+        }
 
     # First, try heuristic fixes (no token cost)
     heuristic_result = _generate_heuristic_fix(task, content)
@@ -728,6 +763,14 @@ def main():
     signal.signal(signal.SIGTERM, signal_handler)
 
     while True:
+        # Stale task recovery: task 'in_progress' yang menggantung (worker
+        # mati / CLI hang) di-reset ke 'dispatched' agar antrean tidak macet.
+        for st in recover_stale_tasks():
+            logger.warning(
+                f"Recovered stale task {st['id']} -> {st['status']} "
+                f"({st.get('stale_reason', '')})"
+            )
+
         for path in list_dispatched_tasks():
             task = load_task(path)
             task_id = task.get("id", "unknown")

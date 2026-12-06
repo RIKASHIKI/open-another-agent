@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Core shared module for MCP Bridge - common utilities, security, and task management."""
+"""Core shared module for open-another-agent - common utilities, security, and task management."""
 
 import json
 import os
@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from datetime import datetime
 from typing import Any
 
 # Workspace root for path traversal protection
@@ -315,6 +316,96 @@ def list_dispatched_tasks() -> list[Path]:
             continue
     tasks.sort(key=lambda x: x[1].get("created_at", ""))
     return [p for p, _ in tasks]
+
+
+# Task yang menggantung lebih lama dari ini dianggap stale (worker mati/hang)
+STALE_TASK_TIMEOUT = int(os.environ.get("STALE_TASK_TIMEOUT", "600"))  # seconds
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts)
+    except Exception:
+        return None
+
+
+def task_age_seconds(task: dict, now: datetime | None = None) -> float | None:
+    """Umur task sejak started_at/created_at dalam detik (None jika tak tahu)."""
+    now = now or datetime.now()
+    for key in ("started_at", "created_at"):
+        ts = _parse_iso(task.get(key))
+        if ts:
+            return (now - ts).total_seconds()
+    return None
+
+
+def recover_stale_tasks(timeout: int | None = None, now: datetime | None = None) -> list[dict]:
+    """Kembalikan task 'in_progress' yang menggantung ke 'dispatched'.
+
+    Satu task hang (mis. CLI agent tidak pernah selesai) tidak boleh
+    menahan antrean. Task dengan started_at lebih tua dari `timeout`
+    di-reset ke 'dispatched' agar diambil ulang; jika retry_count sudah
+    habis, task ditandai 'failed'.
+    """
+    timeout = timeout if timeout is not None else STALE_TASK_TIMEOUT
+    tasks_dir = get_tasks_dir()
+    recovered: list[dict] = []
+    if not tasks_dir.exists():
+        return recovered
+    for p in tasks_dir.glob("*.json"):
+        try:
+            task = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if task.get("status") != "in_progress":
+            continue
+        age = task_age_seconds(task, now)
+        if age is None or age < timeout:
+            continue
+        retry_count = int(task.get("retry_count", 0))
+        if retry_count >= MAX_RETRIES_LIMIT:
+            task["status"] = "failed"
+            task["result"] = f"Stale task (in_progress {int(age)}s > {timeout}s) after {retry_count} retries"
+        else:
+            task["status"] = "dispatched"
+            task["retry_count"] = retry_count + 1
+            task["stale_recovered_at"] = (now or datetime.now()).isoformat()
+            task["stale_reason"] = f"in_progress {int(age)}s exceeded {timeout}s timeout"
+        write_task_atomic(task)
+        recovered.append(task)
+    return recovered
+
+
+def list_all_tasks() -> list[dict]:
+    """Semua task, terbaru dulu (untuk worker_status / dashboard)."""
+    tasks_dir = get_tasks_dir()
+    out: list[dict] = []
+    if not tasks_dir.exists():
+        return out
+    for p in tasks_dir.glob("*.json"):
+        try:
+            task = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        out.append({
+            "id": task.get("id", p.stem),
+            "status": task.get("status", "unknown"),
+            "type": task.get("type", "fix"),
+            "file": task.get("file", ""),
+            "instruction": task.get("instruction", ""),
+            "error": task.get("error", ""),
+            "created_at": task.get("created_at", ""),
+            "started_at": task.get("started_at"),
+            "completed_at": task.get("completed_at"),
+            "age_seconds": task_age_seconds(task),
+        })
+    out.sort(key=lambda t: t.get("created_at", ""), reverse=True)
+    return out
+
+
+MAX_RETRIES_LIMIT = int(os.environ.get("MAX_RETRIES", "3"))
 
 
 def load_task(path: Path) -> dict:

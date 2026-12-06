@@ -45,7 +45,7 @@ juga menerima executable bebas (fallback generik: `<exe> run <prompt>`).
    ```json
    {
      "mcpServers": {
-       "bridge-agent2": {
+       "open-another-agent": {
          "command": "python",
          "args": ["mcp-bridge/server.py"],
          "env": {
@@ -68,6 +68,36 @@ juga menerima executable bebas (fallback generik: `<exe> run <prompt>`).
    python mcp-bridge/oaa.py --list
    python mcp-bridge/oaa.py --list --status completed
    ```
+
+## Tools
+
+| Tool | Fungsi |
+|---|---|
+| `fix(error, file)` | Delegasikan bug-fix ke Agent 2. |
+| `ask(instruction)` | Tanya jawab / review kode / analisis — non-bug-fix, Agent 2 menjawab. |
+| `delegate(instruction)` | Tugas umum non-bug-fix: update README, refactoring, buat file baru. |
+| `run(cmd)` | Jalankan perintah (allowlist-protected). |
+| `result(id)` / `status(id)` | Ambil hasil / status tugas. |
+| `worker_status` | Kesehatan worker: hidup/mati (auto-restart), jumlah task per status, task stale. |
+| `list_tasks` | Semua tugas terbaru untuk monitoring. |
+| `list_agents` | Agen AI terdeteksi (opencode, claude, gemini, codex, antigravity, dll.). |
+| `read_file` / `edit_file` / `apply_patch` | Inspeksi dan edit file (validasi ketat, error dikembalikan `is_error=true`). |
+| `dashboard` | MCP App: Dashboard Task & Agent di UI pane (side panel) host yang mendukung MCP Apps. |
+
+Semua error validasi (`read_file` file kosong/salah, `edit_file` path traversal,
+`apply_patch` invalid, dll.) dikembalikan dengan `is_error=true` agar MCP client
+langsung mengenali kegagalan.
+
+## Reliabilitas Worker
+
+- **Stale task recovery**: task `in_progress` yang menggantung lebih lama dari
+  `STALE_TASK_TIMEOUT` (default 600 detik) otomatis di-reset ke `dispatched`
+  (atau `failed` setelah `MAX_RETRIES`) sehingga satu task hang tidak menahan
+  antrean. Worker juga menjalankan pemulihan ini tiap loop polling.
+- **Timeout CLI ketat**: tiap pemanggilan CLI agent dibatasi `CLI_AGENT_TIMEOUT`
+  (default 120 detik).
+- **Auto-start**: server mengecek lock worker (`worker_status` juga) dan
+  men-spawn ulang `worker.py` bila prosesnya mati.
 
 ## Voices & Invocation
 
@@ -97,7 +127,7 @@ Or in `opencode`'s server configuration (`~/.opencode/config.json`):
 ```json
 {
   "mcpServers": {
-    "bridge-agent2": {
+    "open-another-agent": {
       "command": "opencode",
       "env": {
         "AGENT2_CMD": "opencode"

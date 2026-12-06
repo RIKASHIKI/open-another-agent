@@ -1,3 +1,12 @@
+# Task runtime artifacts (biarkan berjalan, jangan menumpuk di repo)
 .mcp-tasks/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.egg-info/
+
+# Folder & file sisa pengujian
+outside/
+outside_test/
+outside_secret.txt
+write_test.py

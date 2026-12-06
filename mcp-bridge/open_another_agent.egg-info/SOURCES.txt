@@ -1,7 +1,0 @@
-pyproject.toml
-open_another_agent.egg-info/PKG-INFO
-open_another_agent.egg-info/SOURCES.txt
-open_another_agent.egg-info/dependency_links.txt
-open_another_agent.egg-info/entry_points.txt
-open_another_agent.egg-info/requires.txt
-open_another_agent.egg-info/top_level.txt

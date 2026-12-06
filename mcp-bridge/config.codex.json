@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "bridge-agent2": {
+    "open-another-agent": {
       "command": "python",
       "args": ["mcp-bridge/server.py"],
       "env": {

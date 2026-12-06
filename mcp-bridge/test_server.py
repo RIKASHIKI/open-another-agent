@@ -28,7 +28,11 @@ class TestServerSetup:
 
     def test_tools_list_has_all_required_tools(self):
         tool_names = {tool.name for tool in TOOLS}
-        expected = {"fix", "run", "result", "status", "list_agents", "read_file", "edit_file", "apply_patch"}
+        expected = {
+            "fix", "ask", "delegate", "run", "result", "status",
+            "worker_status", "list_tasks", "list_agents", "read_file",
+            "edit_file", "apply_patch", "dashboard",
+        }
         assert tool_names == expected
 
     def test_tool_definitions_have_valid_schema(self):
@@ -49,9 +53,13 @@ class TestHandleListTools:
         ctx = MagicMock()
         result = await handle_list_tools(ctx, None)
         assert isinstance(result.tools, list)
-        assert len(result.tools) == 8
+        assert len(result.tools) == 13
         tool_names = {t.name for t in result.tools}
-        assert tool_names == {"fix", "run", "result", "status", "list_agents", "read_file", "edit_file", "apply_patch"}
+        assert tool_names == {
+            "fix", "ask", "delegate", "run", "result", "status",
+            "worker_status", "list_tasks", "list_agents", "read_file",
+            "edit_file", "apply_patch", "dashboard",
+        }
 
 
 class TestHandleCallToolFix:
@@ -128,10 +136,11 @@ class TestHandleCallToolFix:
         with patch("server.subprocess.Popen") as mock_popen:
             result = await handle_call_tool(ctx, params)
 
+        # Validasi ketat: fix tanpa error/file harus gagal (is_error=True)
+        assert result.is_error is True
+        mock_popen.assert_not_called()
         response = json.loads(result.content[0].text)
-        task = read_task(response["id"])
-        assert task["error"] == ""
-        assert task["file"] == ""
+        assert "error" in response
 
 
 class TestHandleCallToolRun:
@@ -350,7 +359,7 @@ class TestHandleCallToolReadFile:
         params.arguments = {"file": "nonexistent.txt"}
 
         result = await handle_call_tool(ctx, params)
-        assert "Error:" in result.content[0].text
+        assert result.is_error is True
         assert "File not found" in result.content[0].text
 
     @pytest.mark.asyncio
@@ -364,7 +373,7 @@ class TestHandleCallToolReadFile:
         params.arguments = {"file": str(outside)}
 
         result = await handle_call_tool(ctx, params)
-        assert "Error:" in result.content[0].text
+        assert result.is_error is True
         assert "Path traversal blocked" in result.content[0].text
 
 
@@ -418,7 +427,7 @@ class TestHandleCallToolEditFile:
         params.arguments = {"file": str(outside), "content": "malicious"}
 
         result = await handle_call_tool(ctx, params)
-        assert "Error:" in result.content[0].text
+        assert result.is_error is True
         assert "Path traversal blocked" in result.content[0].text
 
 
@@ -477,7 +486,7 @@ class TestHandleCallToolApplyPatch:
         params.arguments = {"file": "test.py", "patch": patch}
 
         result = await handle_call_tool(ctx, params)
-        assert "Error applying patch" in result.content[0].text
+        assert result.is_error is True
 
     @pytest.mark.asyncio
     async def test_apply_patch_outside_workspace(self):
@@ -498,7 +507,7 @@ class TestHandleCallToolApplyPatch:
         params.arguments = {"file": str(outside), "patch": patch}
 
         result = await handle_call_tool(ctx, params)
-        assert "Error applying patch" in result.content[0].text
+        assert result.is_error is True
         assert "Path traversal blocked" in result.content[0].text
 
 
