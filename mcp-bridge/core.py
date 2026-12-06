@@ -67,15 +67,64 @@ def run_command_safe(cmd: str, timeout: int = 120, cwd: str | None = None) -> tu
         # Use a custom approach: split on spaces but respect quoted strings
         args = _parse_command(cmd)
         
-        res = subprocess.run(
-            args,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd or os.getcwd(),
-        )
-        return res.returncode, (res.stdout or "") + (res.stderr or "")
+        # On Windows with pytest fd capture, subprocess pipes can get invalid handle errors
+        # because pytest replaces stdout/stderr with non-inheritable handles.
+        # Workaround: Use temp files for output capture on Windows when under pytest.
+        import tempfile
+        import sys
+        
+        # Check if we're likely running under pytest fd capture
+        # (pytest replaces sys.stdout.fileno() with a pipe that can't be duplicated)
+        use_temp_files = (os.name == "nt" and 
+                          hasattr(sys.stdout, 'fileno') and
+                          'pytest' in sys.modules)
+        
+        if use_temp_files:
+            # Use temp files for stdout/stderr capture with shell redirection
+            # This avoids the handle inheritance issue on Windows
+            import tempfile
+            with tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.out') as stdout_f, \
+                 tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.err') as stderr_f:
+                stdout_path = stdout_f.name
+                stderr_path = stderr_f.name
+            
+            try:
+                # Use shell redirection to write output to files
+                # This bypasses the handle inheritance issue
+                shell_cmd = f'"{args[0]}" ' + ' '.join(f'"{arg}"' if ' ' in arg else arg for arg in args[1:])
+                shell_cmd += f' > "{stdout_path}" 2> "{stderr_path}"'
+                
+                res = subprocess.run(
+                    shell_cmd,
+                    shell=True,
+                    timeout=timeout,
+                    cwd=cwd or os.getcwd(),
+                )
+                # Read output from temp files
+                with open(stdout_path, 'r') as f:
+                    stdout = f.read()
+                with open(stderr_path, 'r') as f:
+                    stderr = f.read()
+                return res.returncode, stdout + stderr
+            finally:
+                # Clean up temp files
+                try:
+                    os.unlink(stdout_path)
+                    os.unlink(stderr_path)
+                except OSError:
+                    pass
+        else:
+            # Normal path - use pipes
+            res = subprocess.run(
+                args,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=cwd or os.getcwd(),
+                close_fds=os.name != "nt",
+            )
+            return res.returncode, (res.stdout or "") + (res.stderr or "")
     except subprocess.TimeoutExpired:
         return -1, f"Timeout after {timeout}s"
     except Exception as e:
@@ -189,21 +238,41 @@ def apply_patch_safe(file_path: str, patch: str) -> tuple[bool, str]:
 
 
 # Task management
-_TASKS_DIR = Path(".mcp-tasks")
+# Use centralized TASKS_DIR from core; overridden via MCP_TASKS_DIR env var or set_tasks_dir()
+_TASKS_DIR: Path | None = None
 
 
 def get_tasks_dir() -> Path:
-    """Get the current tasks directory (allows override for testing)."""
+    """Get the tasks directory, resolved to absolute path.
+
+    Priority:
+    1. MCP_TASKS_DIR environment variable
+    2. .mcp-tasks alongside this module
+    """
+    global _TASKS_DIR
+    if _TASKS_DIR is not None:
+        return _TASKS_DIR
+
+    env_dir = os.environ.get("MCP_TASKS_DIR")
+    if env_dir:
+        _TASKS_DIR = Path(env_dir)
+        return _TASKS_DIR
+
+    # Default: .mcp-tasks alongside this module
+    default = Path(__file__).resolve().parent / ".mcp-tasks"
+    _TASKS_DIR = default if default.exists() else Path(".mcp-tasks")
     return _TASKS_DIR
 
 
 def set_tasks_dir(path: Path) -> None:
-    """Set the tasks directory (for testing)."""
-    global _TASKS_DIR
-    _TASKS_DIR = path
+    """Set the tasks directory (for testing).  Overrides the default resolution."""
+    global _TASKS_DIR, TASKS_DIR
+    _TASKS_DIR = path.resolve()
+    TASKS_DIR = _TASKS_DIR
 
 
-# Backward compatibility
+# Backward compatibility - TASKS_DIR always reflects current configuration
+# (set at import time or via set_tasks_dir())
 TASKS_DIR = get_tasks_dir()
 
 

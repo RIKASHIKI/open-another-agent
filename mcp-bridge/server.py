@@ -47,13 +47,14 @@ from core import (
     read_task,
     write_task_atomic,
     setup_logging,
+    TASKS_DIR,
+    get_tasks_dir,
+    set_tasks_dir,
 )
 
 logger = setup_logging("mcp-bridge.server")
 
 server = Server("open-another-agent")
-TASKS_DIR = Path(".mcp-tasks")
-TASKS_DIR.mkdir(exist_ok=True)
 
 
 # Tool definitions
@@ -186,14 +187,13 @@ async def handle_call_tool(
         if agent_cmd:
             try:
                 if agent_cmd == "worker":
-                    lock_file = Path(".mcp-tasks/worker.lock")
+                    lock_file = Path(TASKS_DIR, "worker.lock")
                     # Check if worker lock exists and process is actually running
                     running = False
                     if lock_file.exists():
                         try:
                             pid = int(lock_file.read_text().strip())
                             # Check if pid is alive on Windows/Unix
-                            import subprocess
                             if os.name == "nt":
                                 res = subprocess.run(["tasklist", "/fi", f"pid eq {pid}"], capture_output=True, text=True)
                                 if str(pid) in res.stdout:
@@ -219,8 +219,9 @@ async def handle_call_tool(
                         )
                 else:
                     # External Agent (opencode, claude, gemini, etc.)
+                    tasks_dir_str = str(TASKS_DIR.absolute()).replace("\\", "/")
                     subprocess.Popen(
-                        [agent_cmd, "run", f"Tugas MCP Bridge baru: Perbaiki error '{task['error']}' di file '{task['file']}'. Konteks: {task['context']}. Baca folder .mcp-tasks dan selesaikan tugas ID {task_id}"],
+                        [agent_cmd, "run", f"Tugas MCP Bridge baru: Perbaiki error '{task['error']}' di file '{task['file']}'. Konteks: {task['context']}. Baca folder {tasks_dir_str} dan selesaikan tugas ID {task_id}"],
                         cwd=os.getcwd(),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,

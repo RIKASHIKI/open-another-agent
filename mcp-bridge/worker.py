@@ -39,6 +39,8 @@ from core import (
     setup_logging,
     detect_test_commands,
     get_git_relative_path,
+    TASKS_DIR,
+    get_tasks_dir,
 )
 
 logger = setup_logging("mcp-bridge.worker")
@@ -49,14 +51,26 @@ RETRY_BACKOFF = int(os.environ.get("RETRY_BACKOFF", "5"))  # seconds
 
 # AI Agent configuration
 AI_AGENT = os.environ.get("AI_AGENT", "").lower()  # opencode, claude, gemini, codex
-WORKER_LOCK_FILE = Path(".mcp-tasks/worker.lock")
+
+
+def get_worker_lock_file() -> Path:
+    """Get worker lock file path using current TASKS_DIR from core."""
+    return Path(get_tasks_dir(), "worker.lock")
+
+
+# Backward compatibility: allow accessing WORKER_LOCK_FILE as module attribute
+def __getattr__(name: str):
+    if name == "WORKER_LOCK_FILE":
+        return get_worker_lock_file()
+    raise AttributeError(f"module 'worker' has no attribute '{name}'")
 
 
 def cleanup_lock():
     """Clean up worker lock file on exit."""
     try:
-        if WORKER_LOCK_FILE.exists():
-            WORKER_LOCK_FILE.unlink()
+        lock_file = get_worker_lock_file()
+        if lock_file.exists():
+            lock_file.unlink()
     except Exception:
         pass
 
@@ -470,7 +484,6 @@ def generate_bounds_check_patch(file_path: str, content: str, error: str) -> str
         # IndexError: list index out of range -> add len() check
         if "IndexError" in error and "[" in line and "]" in line:
             # Extract variable being indexed
-            import re
             idx_match = re.search(r"(\w+)\s*\[", line)
             if idx_match:
                 var = idx_match.group(1)
@@ -711,12 +724,13 @@ def fix_task(task: dict) -> dict:
 
 def main():
     # Create lock file
-    WORKER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    WORKER_LOCK_FILE.write_text(str(os.getpid()))
+    lock_file = get_worker_lock_file()
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text(str(os.getpid()))
     
     logger.info("Starting Worker Agent 2")
     logger.info(f"Poll interval: {POLL_INTERVAL}s, Max retries: {MAX_RETRIES}, Retry backoff: {RETRY_BACKOFF}s")
-    logger.info(f"Tasks dir: {Path('.mcp-tasks').absolute()}")
+    logger.info(f"Tasks dir: {TASKS_DIR.absolute()}")
     logger.info(f"Allowed commands: {', '.join(sorted(ALLOWED_COMMANDS))}")
     if AI_AGENT:
         logger.info(f"AI Agent: {AI_AGENT}")
