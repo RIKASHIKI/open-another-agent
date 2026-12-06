@@ -14,6 +14,22 @@ Mode AI Agent:
 - Set AI_AGENT env var to any agent in agents.py ("opencode", "claude", "gemini",
   "codex", "antigravity", "cursor", "aider", "qwen") to use AI for fixing
 - Default: heuristic fixes only (no AI)
+
+Multi-worker paralel:
+- WORKER_ID      : ID instance worker -> lock worker-<id>.lock (default: worker.lock)
+- WORKER_ROLE    : spesialisasi role (frontend/backend/qa); worker hanya mengambil
+                    task yang role-nya cocok (task.role atau task.roles array)
+- MAX_WORKERS    : jumlah task paralel per instance (ThreadPoolExecutor, default 4)
+- Per task boleh punya field "agent" (override AI_AGENT), "role" (string), 
+                    dan "roles" (array multiple roles).
+
+Role Assignment (Lead-controlled):
+- Lead (Agent 1) assigns role per task via MCP tool parameters: role="backend" 
+  or roles=["frontend", "fullstack"]
+- Generic worker (no WORKER_ROLE): only processes generic tasks (no role, no roles)
+- Specialized worker (WORKER_ROLE="X"): processes tasks with role="X" OR roles array containing "X"
+- Specialized workers do NOT process generic tasks (preserves workload isolation)
+- Task matching priority: task.role (string) checked first, then task.roles (array)
 """
 
 import atexit
@@ -24,6 +40,7 @@ import subprocess
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -45,6 +62,11 @@ from core import (
     STALE_TASK_TIMEOUT,
     TASKS_DIR,
     get_tasks_dir,
+    claim_task,
+    release_claim,
+    clean_stale_claims,
+    acquire_file_lock,
+    release_file_lock,
 )
 
 logger = setup_logging("open-another-agent.worker")
@@ -60,10 +82,28 @@ CLI_AGENT_TIMEOUT = int(os.environ.get("CLI_AGENT_TIMEOUT", "120"))
 # gemini, codex, antigravity, cursor, aider, qwen). Default: heuristic only.
 AI_AGENT = os.environ.get("AI_AGENT", "").lower()
 
+# Multi-worker parallel configuration
+# WORKER_ID  -> lock worker-<id>.lock (jaga instance ini terpisah dari worker.lock)
+# WORKER_ROLE-> spesialisasi role; worker hanya mengambil task dengan role sama
+# MAX_WORKERS-> jumlah task paralel yang diproses satu instance (ThreadPoolExecutor)
+# Per task bisa override agen lewat field "agent" dan spesialisasi lewat field "role".
+WORKER_ID = os.environ.get("WORKER_ID", "").strip()
+WORKER_ROLE = os.environ.get("WORKER_ROLE", "").strip().lower()
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "4"))
+# Owner untuk klaim/lock: identitas instance (WORKER_ID) atau PID jika kosong.
+OWNER_ID = WORKER_ID or f"pid{os.getpid()}"
+# Detik maksimal menunggu per-file lock sebelum task dilaporkan konflik.
+FILE_LOCK_TIMEOUT = int(os.environ.get("FILE_LOCK_TIMEOUT", "60"))
+
 
 def get_worker_lock_file() -> Path:
-    """Get worker lock file path using current TASKS_DIR from core."""
-    return Path(get_tasks_dir(), "worker.lock")
+    """Lock file untuk instance worker ini.
+
+    Dengan WORKER_ID: worker-<id>.lock (multi-instance tanpa bentrok).
+    Tanpa WORKER_ID:  worker.lock (kompatibel arsitektur lama 1 Lead -> 1 Worker).
+    """
+    name = f"worker-{WORKER_ID}.lock" if WORKER_ID else "worker.lock"
+    return Path(get_tasks_dir(), name)
 
 
 # Backward compatibility: allow accessing WORKER_LOCK_FILE as module attribute
@@ -86,23 +126,33 @@ def cleanup_lock():
 atexit.register(cleanup_lock)
 
 
+def _effective_agent(task: dict) -> str:
+    """Agen efektif untuk task: override per-task ("agent") menang atas AI_AGENT."""
+    override = (task.get("agent") or "").strip().lower()
+    if override:
+        return override
+    return AI_AGENT
+
+
 def call_ai_agent_for_fix(task: dict, file_content: str) -> dict | None:
     """Call external AI agent (opencode, claude, gemini, codex) to generate fix."""
-    if not AI_AGENT:
+    agent_key = _effective_agent(task)
+    if not agent_key:
         return None
     
     error = task.get("error", "")
     file_path = task.get("file", "")
     context = task.get("context", "")
     instruction = task.get("instruction", "")
+    role = (task.get("role") or "").strip()
 
     # Tugas umum: instruksi jadi inti prompt; bug-fix: error jadi inti prompt.
     core_request = instruction or error
 
     # Build prompt for AI agent
+    role_line = f"Role: {role}\n" if role else ""
     prompt = f"""You are Agent 2 (Worker) in an MCP Bridge system. Complete the following task.
-
-Task: {core_request}
+{role_line}Task: {core_request}
 File: {file_path}
 Context: {context}
 
@@ -120,14 +170,16 @@ Generate a response as a JSON with this exact format:
 
 Only output the JSON, no extra text. Use allowlisted commands only: python, pip, npm, git, pytest, etc.
 """
+    if role:
+        prompt += f"\nScope your work to the '{role}' specialty."
     
     try:
         # Semua agen terdaftar di agents.py memakai pola CLI non-interaktif
         # yang sama: <exe> [flags] <prompt>. Timeout ketat per pemanggilan:
         # CLI yang hang dihentikan setelah CLI_AGENT_TIMEOUT detik.
-        agent_key = AI_AGENT if AI_AGENT in AGENTS else None
-        if agent_key:
-            argv = AGENTS[agent_key]["call_args"](prompt)
+        agent = agent_key if agent_key in AGENTS else None
+        if agent:
+            argv = AGENTS[agent]["call_args"](prompt)
             try:
                 result = subprocess.run(
                     argv,
@@ -136,7 +188,7 @@ Only output the JSON, no extra text. Use allowlisted commands only: python, pip,
                     timeout=CLI_AGENT_TIMEOUT,
                 )
             except subprocess.TimeoutExpired:
-                logger.warning(f"AI agent {AI_AGENT} timed out after {CLI_AGENT_TIMEOUT}s")
+                logger.warning(f"AI agent {agent} timed out after {CLI_AGENT_TIMEOUT}s")
                 return None
         else:
             return None
@@ -152,7 +204,7 @@ Only output the JSON, no extra text. Use allowlisted commands only: python, pip,
             
             return json.loads(output)
     except Exception as e:
-        logger.warning(f"AI agent {AI_AGENT} failed: {e}")
+        logger.warning(f"AI agent {agent_key} failed: {e}")
     
     return None
 
@@ -682,7 +734,20 @@ def fix_task(task: dict) -> dict:
         report_parts.append("```")
         report_parts.append("")
 
-        success, msg = apply_patch_safe(file_path, patch)
+        # Per-file lock: cegah 2 worker menimpa edit file yang sama secara paralel.
+        # Lock diblokir hingga FILE_LOCK_TIMEOUT, bila tak kebagian task dilaporkan konflik.
+        if file_path and not acquire_file_lock(file_path, OWNER_ID, FILE_LOCK_TIMEOUT):
+            success, msg = False, (
+                f"⚠️ Konflik paralel: '{file_path}' sedang dikunci worker lain "
+                f"(per-file lock tak kebagian dalam {FILE_LOCK_TIMEOUT}s). "
+                "Patch tidak diterapkan; jalankan ulang task nanti."
+            )
+        else:
+            try:
+                success, msg = apply_patch_safe(file_path, patch)
+            finally:
+                if file_path:
+                    release_file_lock(file_path, OWNER_ID)
         if success:
             diff_applied = patch
             report_parts.append("✅ **Patch berhasil diterapkan**")
@@ -738,6 +803,94 @@ def fix_task(task: dict) -> dict:
     }
 
 
+def task_matches_role(task: dict) -> bool:
+    """Worker ber-role hanya mengambil task yang role-nya cocok.
+
+    Worker tanpa WORKER_ROLE hanya mengambil task generic (tanpa role/roles).
+    Worker dengan WORKER_ROLE mengambil task yang:
+      - memiliki role yang sama (task.role == WORKER_ROLE), ATAU
+      - memiliki roles array yang mengandung WORKER_ROLE
+    Task generic (tanpa role dan tanpa roles) HANYA cocok dengan worker tanpa WORKER_ROLE.
+    Spesialis tidak mengambil tugas generic.
+
+    Priority: task.role (string) is checked FIRST, then task.roles (array).
+    If both are set and task.role matches, task.roles is not evaluated.
+    """
+    # Generic worker (no WORKER_ROLE) only handles generic tasks (no role, no roles)
+    if not WORKER_ROLE:
+        task_role = (task.get("role") or "").strip().lower()
+        task_roles = task.get("roles", [])
+        if not isinstance(task_roles, list):
+            task_roles = []
+        return not task_role and not task_roles
+
+    # Specialized worker: match task.role OR task.roles array
+    # Priority: task.role checked first, then task.roles array
+    task_role = (task.get("role") or "").strip().lower()
+    if task_role and task_role == WORKER_ROLE:
+        return True
+
+    task_roles = task.get("roles", [])
+    if isinstance(task_roles, list):
+        for r in task_roles:
+            if isinstance(r, str) and r.strip().lower() == WORKER_ROLE:
+                return True
+
+    return False
+
+
+def process_task(task: dict) -> bool:
+    """Proses satu task dengan klaim atomik; return True bila worker ini yang mengerjakan.
+
+    Klaim mencegah 2 worker mengambil task yang sama. Klaim dibersihkan
+    saat selesai/gagal (finally) agar tak menjadi stale.
+    """
+    task_id = task.get("id", "unknown")
+
+    # Cek retry sebelum klaim: tak ada gunanya merebut task yang tak boleh dijalankan.
+    retry_count = task.get("retry_count", 0)
+    if retry_count >= MAX_RETRIES:
+        logger.warning(f"Task {task_id} max retries exceeded, skipping")
+        task["status"] = "failed"
+        task["result"] = f"Max retries ({MAX_RETRIES}) exceeded"
+        write_task_atomic(task)
+        return True
+
+    if not claim_task(task_id, OWNER_ID):
+        logger.info(f"Task {task_id} sudah diklaim worker lain, lewati")
+        return False
+
+    try:
+        task["status"] = "in_progress"
+        task["started_at"] = datetime.now().isoformat()
+        task["retry_count"] = retry_count
+        task["worker"] = OWNER_ID
+        write_task_atomic(task)
+
+        logger.info(f"Processing {task_id}: {task.get('file','')} "
+                    f"(role={WORKER_ROLE or 'generic'}, retry: {retry_count})")
+
+        try:
+            fix_result = fix_task(task)
+            task["status"] = "completed"
+            task["completed_at"] = datetime.now().isoformat()
+            task.update(fix_result)
+        except Exception as e:
+            task["status"] = "completed"  # Selesai meski error, hindari retry tak berujung
+            task["completed_at"] = datetime.now().isoformat()
+            error_msg = f"Gagal: {e}\n{traceback.format_exc()}"
+            task["result"] = error_msg
+            task["agent2_output"] = error_msg
+            logger.error(f"Error processing {task_id}: {e}")
+
+        write_task_atomic(task)
+        logger.info(f"Completed {task_id} -> {task['status']}")
+        logger.info("-" * 60)
+        return True
+    finally:
+        release_claim(task_id, OWNER_ID)
+
+
 def main():
     # Create lock file
     lock_file = get_worker_lock_file()
@@ -745,6 +898,8 @@ def main():
     lock_file.write_text(str(os.getpid()))
     
     logger.info("Starting Worker Agent 2")
+    logger.info(f"Instance: {OWNER_ID}, role: {WORKER_ROLE or '(generic)'}, "
+                f"parallel tasks: {MAX_WORKERS}")
     logger.info(f"Poll interval: {POLL_INTERVAL}s, Max retries: {MAX_RETRIES}, Retry backoff: {RETRY_BACKOFF}s")
     logger.info(f"Tasks dir: {TASKS_DIR.absolute()}")
     logger.info(f"Allowed commands: {', '.join(sorted(ALLOWED_COMMANDS))}")
@@ -762,54 +917,38 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    while True:
-        # Stale task recovery: task 'in_progress' yang menggantung (worker
-        # mati / CLI hang) di-reset ke 'dispatched' agar antrean tidak macet.
-        for st in recover_stale_tasks():
-            logger.warning(
-                f"Recovered stale task {st['id']} -> {st['status']} "
-                f"({st.get('stale_reason', '')})"
-            )
+    pool = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="oaatask")
+    try:
+        while True:
+            # Bersihkan klaim stale: klaim milik worker mati (killed) dihapus
+            # agar task tak terkunci selamanya dan bisa diambil ulang.
+            for stale in clean_stale_claims():
+                logger.warning(f"Removed stale claim for task {stale}")
 
-        for path in list_dispatched_tasks():
-            task = load_task(path)
-            task_id = task.get("id", "unknown")
+            # Stale task recovery: task 'in_progress' yang menggantung (worker
+            # mati / CLI hang) di-reset ke 'dispatched' agar antrean tidak macet.
+            for st in recover_stale_tasks():
+                logger.warning(
+                    f"Recovered stale task {st['id']} -> {st['status']} "
+                    f"({st.get('stale_reason', '')})"
+                )
 
-            # Check retry count
-            retry_count = task.get("retry_count", 0)
-            if retry_count >= MAX_RETRIES:
-                logger.warning(f"Task {task_id} max retries exceeded, skipping")
-                task["status"] = "failed"
-                task["result"] = f"Max retries ({MAX_RETRIES}) exceeded"
-                write_task_atomic(task)
-                continue
+            # Filter role: worker ber-role hanya mengambil task yang cocok.
+            tasks = [load_task(p) for p in list_dispatched_tasks()]
+            tasks = [t for t in tasks if task_matches_role(t)]
 
-            # Update task status
-            task["status"] = "in_progress"
-            task["started_at"] = datetime.now().isoformat()
-            task["retry_count"] = retry_count
-            write_task_atomic(task)
+            # Eksekusi paralel: semua task cocok diklaim & dikerjakan pool
+            # (Makima MAX_WORKERS task sekaligus per iterasi polling).
+            futures = [pool.submit(process_task, t) for t in tasks]
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception as e:
+                    logger.error(f"Task worker thread failed: {e}")
 
-            logger.info(f"Processing {task_id}: {task.get('file','')} (retry: {retry_count})")
-
-            try:
-                fix_result = fix_task(task)
-                task["status"] = "completed"
-                task["completed_at"] = datetime.now().isoformat()
-                task.update(fix_result)
-            except Exception as e:
-                task["status"] = "completed"  # Mark completed even on error to avoid infinite retry
-                task["completed_at"] = datetime.now().isoformat()
-                error_msg = f"Gagal: {e}\n{traceback.format_exc()}"
-                task["result"] = error_msg
-                task["agent2_output"] = error_msg
-                logger.error(f"Error processing {task_id}: {e}")
-
-            write_task_atomic(task)
-            logger.info(f"Completed {task_id} -> {task['status']}")
-            logger.info("-" * 60)
-
-        time.sleep(POLL_INTERVAL)
+            time.sleep(POLL_INTERVAL)
+    finally:
+        pool.shutdown(wait=False)
 
 
 if __name__ == "__main__":

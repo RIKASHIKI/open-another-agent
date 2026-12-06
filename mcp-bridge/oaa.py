@@ -47,14 +47,22 @@ def _list_tasks(status_filter: str = None, limit: int = 20) -> list[dict]:
     return tasks[:limit]
 
 
-def create_task(error, file_path, context):
+def create_task(error, file_path, context, role="", roles=None):
     TASKS.mkdir(exist_ok=True)
     task_id = str(uuid.uuid4())[:8]
+    if roles is None:
+        roles = []
+    elif isinstance(roles, str):
+        roles = [roles]
+    elif not isinstance(roles, list):
+        roles = []
     task = {
         "id": task_id,
         "error": error,
         "file": file_path,
         "context": context or "",
+        "role": role or "",
+        "roles": roles,
         "status": "dispatched",
         "result": None,
         "agent2_output": None,
@@ -107,6 +115,8 @@ def main():
 Contoh penggunaan:
   python oaa.py "perbaiki error di src/app.py"
   python oaa.py "ModuleNotFoundError: foo" -f src/app.py -c "import foo di baris 1"
+  python oaa.py "perbaiki error" --role backend
+  python oaa.py "perbaiki error" --roles frontend,backend,fullstack
   python oaa.py --status abc12345
   python oaa.py --list
   python oaa.py --list --status completed
@@ -117,6 +127,8 @@ Contoh penggunaan:
     parser.add_argument("task", nargs="?", help="Deskripsi tugas / error yang ingin diperbaiki")
     parser.add_argument("--file", "-f", default="", help="Path file yang error")
     parser.add_argument("--context", "-c", default="", help="Konteks tambahan")
+    parser.add_argument("--role", default="", help="Spesialisasi role (mis. frontend, backend, qa)")
+    parser.add_argument("--roles", default="", help="Multiple roles comma-separated (mis. frontend,backend,fullstack)")
     parser.add_argument("--no-wait", action="store_true", help="Tidak tunggu hasil (async)")
     parser.add_argument("--status", "-s", metavar="ID", help="Cek status tugas berdasarkan ID")
     parser.add_argument("--list", "-l", action="store_true", help="List tugas terbaru")
@@ -196,10 +208,15 @@ Contoh penggunaan:
         parser.print_help()
         sys.exit(1)
 
-    task_id = create_task(args.task, args.file, args.context)
+    roles_list = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles else []
+    task_id = create_task(args.task, args.file, args.context, args.role, roles_list)
     print(f"[OAA] Tugas dibuat: {task_id}")
     print(f"[OAA] File: {args.file or '-'}")
     print(f"[OAA] Task: {args.task[:100]}")
+    if args.role:
+        print(f"[OAA] Role: {args.role}")
+    if roles_list:
+        print(f"[OAA] Roles: {', '.join(roles_list)}")
 
     if args.no_wait:
         print("[OAA] Tugas dikirim (async). Gunakan 'python oaa.py --status <id>' untuk cek hasil.")

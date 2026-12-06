@@ -5,9 +5,12 @@ MCP 2.x API: stdio transport, add_request_handler pattern.
 
 Tools:
 - fix: Agent 2 perbaiki error. Kirim error, file, dan konteks singkat.
+      (opsional: agent=override AI agent per task, role=spesialisasi frontend/backend/qa).
 - run: Jalankan perintah build/test via shell (allowlist-protected).
 - result: Ambil hasil tugas Agent 2 berdasarkan ID.
+- results: Ambil hasil banyak task_id sekaligus + tunggu hingga selesai (timeout).
 - status: Cek status tugas Agent 2 berdasarkan ID.
+- dispatch_batch: Dispatch banyak task sekaligus secara paralel; return list task_id.
 - list_agents: Scan dan daftar AI agent yang tersedia di sistem.
 - read_file: Baca isi file (untuk Agent 1 inspect).
 - edit_file: Edit file langsung (untuk Agent 2 apply fix).
@@ -19,6 +22,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +61,8 @@ from core import (
     TASKS_DIR,
     get_tasks_dir,
     set_tasks_dir,
+    acquire_file_lock,
+    release_file_lock,
 )
 
 logger = setup_logging("open-another-agent.server")
@@ -80,30 +86,45 @@ def _error(msg: str) -> CallToolResult:
     return _json({"error": msg}, is_error=True)
 
 
-def ensure_worker_running() -> dict:
+def _pid_alive(pid: int) -> bool:
+    """Cek apakah PID masih hidup (Windows & POSIX)."""
+    try:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["tasklist", "/fi", f"pid eq {pid}"], capture_output=True, text=True
+            )
+            return str(pid) in res.stdout
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_worker_running(worker_id: str | None = None, role: str | None = None) -> dict:
     """Cek lock worker; jika prosesnya mati, spawn ulang worker.py.
+
+    worker_id/role mengaktifkan multi-instance: lock worker-<id>.lock dengan
+    env WORKER_ID/WORKER_ROLE, tanpa bentrok dengan worker.lock default.
 
     Returns: {"running": bool, "pid": int|None, "restarted": bool}
     """
-    lock_file = Path(TASKS_DIR, "worker.lock")
+    lock_name = f"worker-{worker_id}.lock" if worker_id else "worker.lock"
+    lock_file = Path(TASKS_DIR, lock_name)
     if lock_file.exists():
         try:
             pid = int(lock_file.read_text().strip())
-            if os.name == "nt":
-                res = subprocess.run(
-                    ["tasklist", "/fi", f"pid eq {pid}"], capture_output=True, text=True
-                )
-                running = str(pid) in res.stdout
-            else:
-                os.kill(pid, 0)
-                running = True
-            if running:
+            if _pid_alive(pid):
                 return {"running": True, "pid": pid, "restarted": False}
         except Exception:
             pass
     # Belum jalan -> spawn ulang
     try:
         lock_file.parent.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        if worker_id:
+            env["WORKER_ID"] = worker_id
+        if role:
+            env["WORKER_ROLE"] = role
         subprocess.Popen(
             [sys.executable, "worker.py"],
             cwd=os.getcwd(),
@@ -111,7 +132,7 @@ def ensure_worker_running() -> dict:
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             start_new_session=True if os.name != "nt" else False,
-            env=dict(os.environ),
+            env=env,
         )
         return {"running": False, "pid": None, "restarted": True}
     except Exception as e:
@@ -119,9 +140,40 @@ def ensure_worker_running() -> dict:
         return {"running": False, "pid": None, "restarted": False, "error": str(e)}
 
 
+def list_worker_instances() -> list[dict]:
+    """Daftar instance worker aktif (worker.lock + worker-<id>.lock)."""
+    out: list[dict] = []
+    lock_dir = Path(TASKS_DIR)
+    if not lock_dir.exists():
+        return out
+    for lock in sorted(lock_dir.glob("worker*.lock")):
+        entry = {"lock": lock.name, "pid": None, "alive": False}
+        try:
+            pid = int(lock.read_text().strip())
+            entry["pid"] = pid
+            entry["alive"] = _pid_alive(pid)
+        except Exception:
+            pass
+        out.append(entry)
+    return out
+
+
 def dispatch_task(task_type: str, arguments: dict) -> CallToolResult:
-    """Buat task (fix/ask/delegate) dan spawn Agent 2 via registry."""
+    """Buat task (fix/ask/delegate) dan spawn Agent 2 via registry.
+
+    arguments["agent"]/["role"]/["roles"] (opsional) disetel sebagai field task sehingga
+    worker memakai AI agent dan spesialisasi role tersebut.
+    """
     task_id = str(uuid.uuid4())[:8]
+    # Support both single role (string) and roles array
+    role = arguments.get("role", "")
+    roles = arguments.get("roles", [])
+    if isinstance(roles, str):
+        roles = [roles]
+    elif not isinstance(roles, list):
+        roles = []
+    # Validate: only keep non-empty string elements in roles array
+    roles = [r for r in roles if isinstance(r, str) and r.strip()]
     task = {
         "id": task_id,
         "type": task_type,
@@ -129,6 +181,9 @@ def dispatch_task(task_type: str, arguments: dict) -> CallToolResult:
         "instruction": arguments.get("instruction", ""),
         "file": arguments.get("file", ""),
         "context": arguments.get("context", ""),
+        "agent": arguments.get("agent", ""),
+        "role": role,
+        "roles": roles,
         "status": "dispatched",
         "result": None,
         "agent2_output": None,
@@ -147,6 +202,12 @@ def dispatch_task(task_type: str, arguments: dict) -> CallToolResult:
             else:
                 tasks_dir_str = str(TASKS_DIR.absolute()).replace("\\", "/")
                 core_request = task["instruction"] or task["error"]
+                role = task.get("role", "")
+                roles = task.get("roles", [])
+                if role:
+                    core_request += f" (spesialisasi role: {role})"
+                elif roles:
+                    core_request += f" (spesialisasi roles: {', '.join(roles)})"
                 argv = make_dispatch_args(
                     agent_cmd, task_id, core_request,
                     task["file"], task["context"], tasks_dir_str,
@@ -275,39 +336,46 @@ async def handle_read_resource(
 TOOLS = [
     Tool(
         name="fix",
-        description="Agent 2 perbaiki error. Kirim error, file, dan konteks singkat.",
+        description="Agent 2 perbaiki error. Kirim error, file, dan konteks singkat. Opsional: agent (override AI agent per task), role (spesialisasi), dan roles (array multiple roles).",
         inputSchema={
             "type": "object",
             "properties": {
                 "error": {"type": "string", "description": "Pesan error lengkap"},
                 "file": {"type": "string", "description": "Path file yang error"},
                 "context": {"type": "string", "description": "Konteks tambahan (opsional)"},
+                "agent": {"type": "string", "description": "Override AI agent untuk task ini (mis. gemini, claude, opencode, codex); kosong = pakai AI_AGENT global"},
+                "role": {"type": "string", "description": "Spesialisasi role task (mis. frontend, backend, qa, tester); disertakan ke prompt AI agent"},
+                "roles": {"type": "array", "items": {"type": "string"}, "description": "Multiple acceptable roles (mis. ['frontend', 'fullstack'])"},
             },
             "required": ["error", "file"],
         },
     ),
     Tool(
         name="ask",
-        description="Delegasikan pertanyaan/analisis non-bug-fix ke Agent 2 (seperti review kode, penjelasan, atau saran).",
+        description="Delegasikan pertanyaan/analisis non-bug-fix ke Agent 2 (seperti review kode, penjelasan, atau saran). Opsional: role (spesialisasi) dan roles (array multiple roles).",
         inputSchema={
             "type": "object",
             "properties": {
                 "instruction": {"type": "string", "description": "Pertanyaan atau instruksi untuk Agent 2"},
                 "file": {"type": "string", "description": "Path file acuan (opsional)"},
                 "context": {"type": "string", "description": "Konteks tambahan (opsional)"},
+                "role": {"type": "string", "description": "Spesialisasi role task (mis. frontend, backend, qa, tester); disertakan ke prompt AI agent"},
+                "roles": {"type": "array", "items": {"type": "string"}, "description": "Multiple acceptable roles (mis. ['frontend', 'fullstack'])"},
             },
             "required": ["instruction"],
         },
     ),
     Tool(
         name="delegate",
-        description="Delegasikan tugas umum non-bug-fix ke Agent 2 (seperti update README.md, refactoring, pembuatan file baru).",
+        description="Delegasikan tugas umum non-bug-fix ke Agent 2 (seperti update README.md, refactoring, pembuatan file baru). Opsional: role (spesialisasi) dan roles (array multiple roles).",
         inputSchema={
             "type": "object",
             "properties": {
                 "instruction": {"type": "string", "description": "Instruksi tugas umum untuk Agent 2"},
                 "file": {"type": "string", "description": "Path file target utama (opsional)"},
                 "context": {"type": "string", "description": "Konteks tambahan (opsional)"},
+                "role": {"type": "string", "description": "Spesialisasi role task (mis. frontend, backend, qa, tester); disertakan ke prompt AI agent"},
+                "roles": {"type": "array", "items": {"type": "string"}, "description": "Multiple acceptable roles (mis. ['frontend', 'fullstack'])"},
             },
             "required": ["instruction"],
         },
@@ -343,6 +411,45 @@ TOOLS = [
                 "id": {"type": "string", "description": "ID tugas"}
             },
             "required": ["id"],
+        },
+    ),
+    Tool(
+        name="results",
+        description="Ambil hasil banyak task_id sekaligus; tunggu hingga selesai atau timeout. Return list {id, status, result} per task.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "List ID tugas"},
+                "timeout": {"type": "number", "description": "Maksimal detik menunggu semua selesai (default 300)", "default": 300},
+            },
+            "required": ["ids"],
+        },
+    ),
+    Tool(
+        name="dispatch_batch",
+        description="Dispatch banyak task sekaligus secara paralel ke multi-worker. Tiap item: {error, instruction, file, context, agent, role, roles}. Return list task_id.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "description": "List task untuk di-dispatch paralel",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "error": {"type": "string", "description": "Pesan error / inti bug-fix"},
+                            "instruction": {"type": "string", "description": "Instruksi tugas (untuk type ask/delegate)"},
+                            "file": {"type": "string", "description": "Path file terkait"},
+                            "context": {"type": "string", "description": "Konteks tambahan (opsional)"},
+                            "agent": {"type": "string", "description": "Override AI agent (opsional)"},
+                            "role": {"type": "string", "description": "Spesialisasi role (frontend, backend, qa, tester, dll)"},
+                            "roles": {"type": "array", "items": {"type": "string"}, "description": "Multiple acceptable roles (mis. ['frontend', 'fullstack'])"},
+                        },
+                        "required": [],
+                    },
+                },
+            },
+            "required": ["tasks"],
         },
     ),
     Tool(
@@ -459,6 +566,68 @@ async def handle_call_tool(
             return _json({"id": task["id"], "status": task["status"]})
         return _error("not found")
 
+    if name == "results":
+        ids = arguments.get("ids")
+        if not isinstance(ids, list) or not ids:
+            return _error("Parameter 'ids' wajib berupa list ID tugas yang tidak kosong")
+        try:
+            timeout = float(arguments.get("timeout", 300))
+        except (TypeError, ValueError):
+            return _error("Parameter 'timeout' wajib berupa angka (detik)")
+        timeout = min(max(timeout, 0.0), 3600.0)
+        deadline = time.monotonic() + timeout
+        results: list[dict] = []
+        while True:
+            results = []
+            for tid in ids:
+                tid = str(tid)
+                task = read_task(tid)
+                if task is None:
+                    results.append({"id": tid, "status": "not_found"})
+                    continue
+                entry = {"id": task.get("id", tid), "status": task.get("status")}
+                if entry["status"] in ("completed", "failed"):
+                    entry["result"] = task.get("result")
+                    entry["agent2_output"] = task.get("agent2_output")
+                    if task.get("diff"):
+                        entry["diff"] = task["diff"]
+                results.append(entry)
+            if all(e["status"] in ("completed", "failed", "not_found") for e in results):
+                return _json({"results": results, "all_done": True, "timed_out": False})
+            if time.monotonic() >= deadline:
+                return _json({"results": results, "all_done": False, "timed_out": True})
+            await asyncio.sleep(0.5)
+
+    if name == "dispatch_batch":
+        items = arguments.get("tasks")
+        if not isinstance(items, list) or not items:
+            return _error("Parameter 'tasks' wajib berupa list task yang tidak kosong")
+        # Satu worker default (multi-task paralel via ThreadPoolExecutor) cukup
+        # memproses batch; pastikan ia jalan sebelum dispatch.
+        ensure_worker_running()
+        task_ids: list[str] = []
+        for i, item in enumerate(items):
+            if not isinstance(item, dict):
+                return _error(f"Item {i} pada 'tasks' wajib berupa object")
+            args = {k: item.get(k, "") for k in ("error", "instruction", "file", "context", "agent", "role")}
+            if "roles" in item:
+                args["roles"] = item["roles"]
+            task_type = item.get("type", "")
+            if task_type not in ("fix", "ask", "delegate"):
+                # Infer: hanya instruksi tanpa error = ask; selain itu = fix
+                task_type = "ask" if args["instruction"] and not args["error"] else "fix"
+            if task_type == "fix" and not args["error"] and not args["file"]:
+                return _error(f"Item {i}: untuk type fix, 'error' atau 'file' wajib diisi")
+            if task_type in ("ask", "delegate") and not args["instruction"]:
+                return _error(f"Item {i}: untuk type {task_type}, 'instruction' wajib diisi")
+            resp = dispatch_task(task_type, args)
+            task_ids.append(json.loads(resp.content[0].text)["id"])
+        return _json({
+            "task_ids": task_ids,
+            "count": len(task_ids),
+            "note": "Gunakan results(ids, timeout) untuk mengambil semua hasil sekaligus.",
+        })
+
     if name == "worker_status":
         health = ensure_worker_running()
         tasks = list_all_tasks()
@@ -470,6 +639,7 @@ async def handle_call_tool(
                 stale.append({"id": t["id"], "age_seconds": t["age_seconds"]})
         return _json({
             "worker": health,
+            "workers": list_worker_instances(),
             "tasks_by_status": counts,
             "total_tasks": len(tasks),
             "stale_in_progress": stale,
@@ -499,7 +669,13 @@ async def handle_call_tool(
         if not file_path:
             return _error("Parameter 'file' wajib diisi")
         content = arguments.get("content", "")
-        success, msg = write_file_safe(file_path, content)
+        # Per-file lock: jangan timpa file yang sedang diedit worker paralel.
+        if not acquire_file_lock(file_path, "lead-mcp", 30.0):
+            return _error(f"Konflik: '{file_path}' sedang dikunci worker lain, coba lagi nanti")
+        try:
+            success, msg = write_file_safe(file_path, content)
+        finally:
+            release_file_lock(file_path, "lead-mcp")
         if success:
             return _text(f"File written: {file_path}")
         return _error(msg)
@@ -511,7 +687,12 @@ async def handle_call_tool(
         patch = arguments.get("patch", "")
         if not patch:
             return _error("Parameter 'patch' wajib diisi")
-        success, msg = apply_patch_safe(file_path, patch)
+        if not acquire_file_lock(file_path, "lead-mcp", 30.0):
+            return _error(f"Konflik: '{file_path}' sedang dikunci worker lain, coba lagi nanti")
+        try:
+            success, msg = apply_patch_safe(file_path, patch)
+        finally:
+            release_file_lock(file_path, "lead-mcp")
         if success:
             return _text(f"Patch applied: {file_path}")
         return _error(msg)

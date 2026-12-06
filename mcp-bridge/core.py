@@ -6,6 +6,9 @@ import os
 import shlex
 import subprocess
 import sys
+import time
+import hashlib
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 from typing import Any
@@ -406,6 +409,170 @@ def list_all_tasks() -> list[dict]:
 
 
 MAX_RETRIES_LIMIT = int(os.environ.get("MAX_RETRIES", "3"))
+
+
+# --- Atomic task claiming (multi-worker aman) ---
+
+def _claim_path(task_id: str) -> Path:
+    return get_tasks_dir() / f"{task_id}.claim"
+
+
+def claim_task(task_id: str, owner: str) -> bool:
+    """Klaim task secara atomik (O_CREAT|O_EXCL) agar tidak 2 worker sama task.
+
+    Return True jika klaim diambil, False jika worker lain sudah memegang.
+    """
+    p = _claim_path(task_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"owner": owner, "pid": os.getpid(), "ts": datetime.now().isoformat()}, f)
+    return True
+
+
+def release_claim(task_id: str, owner: str | None = None) -> None:
+    """Bersihkan klaim task. Tanpa owner: hapus apa adanya; dengan owner: hanya pemilik."""
+    p = _claim_path(task_id)
+    try:
+        if not p.exists():
+            return
+        if owner is None:
+            p.unlink()
+            return
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if str(data.get("owner")) == str(owner):
+            p.unlink()
+    except Exception:
+        pass
+
+
+def pid_alive(pid: int) -> bool:
+    """Cek apakah process masih hidup (Windows & POSIX)."""
+    try:
+        if int(pid) == os.getpid():
+            return True
+        if os.name == "nt":
+            res = subprocess.run(
+                ["tasklist", "/fi", f"pid eq {pid}"],
+                capture_output=True, text=True, timeout=10,
+            )
+            return str(pid) in res.stdout
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return False
+
+
+CLAIM_STALE_TIMEOUT = int(os.environ.get("CLAIM_STALE_TIMEOUT", str(STALE_TASK_TIMEOUT)))
+
+
+def clean_stale_claims(now: datetime | None = None) -> list[str]:
+    """Hapus file klaim stale (pemilik mati atau terlalu lama) agar task tak terkunci selamanya."""
+    removed: list[str] = []
+    tasks_dir = get_tasks_dir()
+    if not tasks_dir.exists():
+        return removed
+    now = now or datetime.now()
+    for p in tasks_dir.glob("*.claim"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        ts = _parse_iso(data.get("ts"))
+        stale_age = ts is not None and (now - ts).total_seconds() > CLAIM_STALE_TIMEOUT
+        stale_pid = False
+        pid = data.get("pid")
+        if pid and int(pid) != os.getpid():
+            stale_pid = not pid_alive(int(pid))
+        if stale_age or stale_pid:
+            try:
+                p.unlink()
+                removed.append(p.stem)
+            except Exception:
+                pass
+    return removed
+
+
+# --- Per-file lock (anti konflik edit paralel) ---
+
+class FileLockError(Exception):
+    """Gagal mengambil per-file lock dalam batas timeout."""
+
+
+FILE_LOCK_STALE_TIMEOUT = int(os.environ.get("FILE_LOCK_STALE_TIMEOUT", "300"))
+
+
+def _file_lock_path(file_path: str) -> Path:
+    key = hashlib.sha1(str(Path(file_path).resolve()).encode("utf-8")).hexdigest()[:16]
+    return get_tasks_dir() / ".file-locks" / f"{key}.lock"
+
+
+def acquire_file_lock(file_path: str, owner: str, timeout: float = 60.0) -> bool:
+    """Ambil lock eksklusif per file; blocking hingga `timeout` detik.
+
+    Lock milik pid mati diambil alih (stale takeover). Return False bila tak kebagian.
+    """
+    p = _file_lock_path(file_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(float(timeout), 0.1)
+    while True:
+        try:
+            fd = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"owner": owner, "pid": os.getpid(), "epoch": time.time()}, f)
+            return True
+        except FileExistsError:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                takeover = (
+                    not pid_alive(int(data.get("pid", -1)))
+                    or time.time() - float(data.get("epoch", 0)) > FILE_LOCK_STALE_TIMEOUT
+                )
+            except Exception:
+                takeover = True
+            if takeover:
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+        except Exception:
+            return False
+
+
+def release_file_lock(file_path: str, owner: str | None = None) -> None:
+    """Lepaskan per-file lock (hanya oleh pemilik bila owner diberikan)."""
+    p = _file_lock_path(file_path)
+    try:
+        if not p.exists():
+            return
+        if owner is None:
+            p.unlink()
+            return
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if str(data.get("owner")) == str(owner):
+            p.unlink()
+    except Exception:
+        pass
+
+
+@contextmanager
+def file_lock(file_path: str, owner: str, timeout: float = 60.0):
+    """Context manager per-file lock; raise FileLockError bila tak kebagian."""
+    if not acquire_file_lock(file_path, owner, timeout):
+        raise FileLockError(f"File terkunci oleh worker lain: {file_path}")
+    try:
+        yield
+    finally:
+        release_file_lock(file_path, owner)
 
 
 def load_task(path: Path) -> dict:

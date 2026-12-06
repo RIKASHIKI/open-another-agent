@@ -32,6 +32,7 @@ class TestServerSetup:
             "fix", "ask", "delegate", "run", "result", "status",
             "worker_status", "list_tasks", "list_agents", "read_file",
             "edit_file", "apply_patch", "dashboard",
+            "dispatch_batch", "results",
         }
         assert tool_names == expected
 
@@ -53,12 +54,13 @@ class TestHandleListTools:
         ctx = MagicMock()
         result = await handle_list_tools(ctx, None)
         assert isinstance(result.tools, list)
-        assert len(result.tools) == 13
+        assert len(result.tools) == 15
         tool_names = {t.name for t in result.tools}
         assert tool_names == {
             "fix", "ask", "delegate", "run", "result", "status",
             "worker_status", "list_tasks", "list_agents", "read_file",
             "edit_file", "apply_patch", "dashboard",
+            "dispatch_batch", "results",
         }
 
 
