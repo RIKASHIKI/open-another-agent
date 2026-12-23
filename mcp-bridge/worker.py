@@ -234,6 +234,8 @@ def analyze_error_and_generate_fix(task: dict) -> dict:
                     "commands": ai_result.get("commands", []),
                     "analysis": f"AI agent {AI_AGENT} result",
                     "confidence": 0.9,
+                    "ai_fallback": False,
+                    "ai_status": "used",
                 }
         # Tanpa AI: kembalikan analisis konten agar Lead tetap dapat jawaban.
         return {
@@ -242,13 +244,17 @@ def analyze_error_and_generate_fix(task: dict) -> dict:
             "commands": [],
             "analysis": f"Instruction: {task.get('instruction', '')}\nFile: {file_path}\nContext: {context}\nFile content (first 2000 chars):\n{content[:2000]}",
             "confidence": 0.0,
+            "ai_fallback": True,
+            "ai_status": "not_configured",
         }
 
     # First, try heuristic fixes (no token cost)
     heuristic_result = _generate_heuristic_fix(task, content)
-    
-    # If heuristic has high confidence, use it
+
+    # If heuristic has high confidence, use it (no AI fallback needed)
     if heuristic_result.get("confidence", 0) >= 0.7:
+        heuristic_result.setdefault("ai_fallback", False)
+        heuristic_result.setdefault("ai_status", "heuristic_used")
         return heuristic_result
     
     # Otherwise, try AI agent if configured (token cost)
@@ -261,11 +267,15 @@ def analyze_error_and_generate_fix(task: dict) -> dict:
                 "explanation": ai_result.get("explanation", "AI-generated fix"),
                 "commands": ai_result.get("commands", []),
                 "analysis": f"AI agent {AI_AGENT} generated fix",
-                "confidence": 0.9
+                "confidence": 0.9,
+                "ai_fallback": False,
+                "ai_status": "used",
             }
         else:
             logger.warning(f"AI agent {AI_AGENT} returned no usable fix, using heuristic fallback")
-    
+            heuristic_result["ai_fallback"] = True
+            heuristic_result["ai_status"] = "fallback"
+
     # Return heuristic result even with low confidence
     return heuristic_result
 
@@ -339,9 +349,11 @@ def _generate_heuristic_fix(task: dict, content: str) -> dict:
         match = re.search(r"['\"]([^'\"]+)['\"]", error)
         if match:
             missing_file = match.group(1)
+            # Generate patch to create empty file (works cross-platform, avoids shell metacharacters)
+            rel_missing = get_git_relative_path(missing_file)
             fixes.append({
-                "type": "command",
-                "cmd": f"mkdir -p $(dirname {missing_file}) && touch {missing_file}",
+                "type": "patch",
+                "patch": f"--- /dev/null\n+++ b/{rel_missing}\n@@ -0,0 +1 @@\n+",
                 "explanation": f"Create missing file: {missing_file}"
             })
 
@@ -349,9 +361,11 @@ def _generate_heuristic_fix(task: dict, content: str) -> dict:
     if "PermissionError" in error or "Permission denied" in error:
         match = re.search(r"['\"]([^'\"]+)['\"]", error)
         target = match.group(1) if match else file_path
+        # Use Python to set executable bit (works cross-platform, 'python' is in ALLOWED_COMMANDS)
+        rel_target = get_git_relative_path(target)
         fixes.append({
             "type": "command",
-            "cmd": f"chmod +x {target}",
+            "cmd": f"python -c \"import os; os.chmod('{rel_target}', 0o755)\"",
             "explanation": f"Fix permissions for: {target}"
         })
 
@@ -389,7 +403,7 @@ def _generate_heuristic_fix(task: dict, content: str) -> dict:
 
     # Calculate confidence for heuristic fixes
     heuristic_confidence = len(fixes) > 0
-    
+
     # If no specific fix, return a generic analysis
     if not fixes:
         return {
@@ -402,7 +416,13 @@ def _generate_heuristic_fix(task: dict, content: str) -> dict:
 
     # Return first applicable fix with confidence
     fix = fixes[0]
-    confidence = 0.8 if fix["type"] == "command" else 0.6
+    # Higher confidence for well-known patterns with patch fixes
+    if fix["type"] == "command":
+        confidence = 0.8
+    elif fix.get("patch") and ("FileNotFoundError" in error or "Permission denied" in error or "PermissionError" in error):
+        confidence = 0.8  # These patterns have reliable patch fixes
+    else:
+        confidence = 0.6
     if fix["type"] == "command":
         return {
             "patch": "",
@@ -518,7 +538,7 @@ def generate_type_fix_patch(file_path: str, content: str, error: str) -> str:
         if attr_match:
             attr = attr_match.group(1)
             lines = content.splitlines(keepends=True)
-            rel_path = os.path.relpath(file_path)
+            rel_path = get_git_relative_path(file_path)
             for i, line in enumerate(lines):
                 if f".{attr}" in line and "if" not in line:
                     # Add None check
@@ -800,6 +820,8 @@ def fix_task(task: dict) -> dict:
         "diff": diff_applied,
         "test_output": test_output,
         "commands_run": commands_run,
+        "ai_fallback": fix_result.get("ai_fallback", False),
+        "ai_status": fix_result.get("ai_status", "unknown"),
     }
 
 

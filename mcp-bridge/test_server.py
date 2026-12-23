@@ -40,10 +40,10 @@ class TestServerSetup:
         for tool in TOOLS:
             assert tool.name
             assert tool.description
-            # MCP Tool uses snake_case attribute: input_schema
-            assert tool.input_schema
-            assert tool.input_schema.get("type") == "object"
-            assert "properties" in tool.input_schema
+            # MCP Tool uses camelCase attribute: inputSchema
+            assert tool.inputSchema
+            assert tool.inputSchema.get("type") == "object"
+            assert "properties" in tool.inputSchema
 
 
 class TestHandleListTools:

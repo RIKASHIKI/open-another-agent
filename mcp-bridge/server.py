@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """open-another-agent MCP Server - jembatan Agent 1 (Lead) ke Agent 2 (Worker).
 Agnostik terhadap model: Gemini, OpenCode, Codex, Claude, dan lainnya.
-MCP 2.x API: stdio transport, add_request_handler pattern.
 
 Tools:
 - fix: Agent 2 perbaiki error. Kirim error, file, dan konteks singkat.
@@ -27,7 +26,11 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from mcp.server import Server, ServerRequestContext
+from mcp.server import Server
+try:
+    from mcp.server import ServerRequestContext
+except ImportError:
+    from mcp.shared.context import RequestContext as ServerRequestContext
 from mcp.types import (
     Tool,
     TextContent,
@@ -125,9 +128,10 @@ def ensure_worker_running(worker_id: str | None = None, role: str | None = None)
             env["WORKER_ID"] = worker_id
         if role:
             env["WORKER_ROLE"] = role
+        worker_script = str(Path(__file__).parent / "worker.py")
         subprocess.Popen(
-            [sys.executable, "worker.py"],
-            cwd=os.getcwd(),
+            [sys.executable, worker_script],
+            cwd=str(Path(__file__).parent),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
@@ -700,19 +704,17 @@ async def handle_call_tool(
     if name == "dashboard":
         return CallToolResult(
             content=[TextContent(type="text", text="Dashboard rendered in UI pane")],
-            meta={"ui": {"resourceUri": "ui://bridge/dashboard.html"}},
+            _meta={"ui": {"resourceUri": "ui://bridge/dashboard.html"}},
         )
 
-    return CallToolResult(
-        content=[TextContent(type="text", text=json.dumps({"error": "unknown tool"}))]
-    )
+    return _error("unknown tool")
 
 
 # Register handlers (MCP 2.x pattern)
-server.add_request_handler("tools/list", PaginatedRequestParams, handle_list_tools)
-server.add_request_handler("tools/call", CallToolRequestParams, handle_call_tool)
-server.add_request_handler("resources/list", PaginatedRequestParams, handle_list_resources)
-server.add_request_handler("resources/read", ReadResourceRequestParams, handle_read_resource)
+server.list_tools = handle_list_tools
+server.call_tool = handle_call_tool
+server.list_resources = handle_list_resources
+server.read_resource = handle_read_resource
 
 
 async def main():

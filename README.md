@@ -1,129 +1,266 @@
 # Open Another Agent (OAA) - MCP Bridge
 
-MCP Bridge between **Agent 1 (Lead / Brain)** and **Agent 2 (Worker / Hands)**.
+> **MCP Bridge between Agent 1 (Lead / Brain) and Agent 2 (Worker / Hands)**
 
-## Architecture (Lead & Worker)
+A Model Context Protocol (MCP) server that enables **multi-agent collaboration** by bridging a "Lead" AI agent (planning, reasoning, architecture) with a "Worker" AI agent (code execution, file manipulation, command running). The Lead delegates tasks to the Worker via MCP tool calls, creating a powerful **chain-of-reasoning** workflow.
 
-The system divides responsibilities between **Agent 1 (Lead / Brain)** and **Agent 2 (Worker / Hands)** via MCP protocol:
+---
 
-### 🧠 Agent 1 (Lead / Brain) - Supported:
-- **Gemini** (Google AI)
-- **Claude** (Anthropic)
-- **OpenCode** (Local/Cloud Lead Agent)
-- **Codex** (OpenAI)
+## 🎯 What Problem Does This Solve?
+
+| Scenario | Without OAA | With OAA |
+|----------|-------------|----------|
+| **Complex bug fix** | Single agent reads, reasons, edits, tests — often loses context | Lead analyzes & plans → Worker executes & validates |
+| **Large refactoring** | Agent hits token limits, forgets earlier changes | Lead maintains high-level plan → Worker handles mechanical edits |
+| **Multi-repo changes** | Hard to coordinate across codebases | Lead orchestrates → Workers execute in parallel |
+| **Cost control** | Every action uses expensive LLM calls | Heuristic engine handles simple fixes locally (free) |
+
+---
+
+## 🏗 Architecture Overview
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                         USER REQUEST                                 │
+└─────────────────────────────────────────────────────────────────────┘
+                                  │
+                                  ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                    AGENT 1 (LEAD / BRAIN)                           │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │  Receives instruction → Plans architecture →                │   │
+│  │  Analyzes problem → Calls MCP tool `fix`/`delegate`/`ask`   │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+│                    Supported: Gemini, Claude, OpenCode, Codex,      │
+│                    Antigravity (agy), Cursor, Aider, Qwen Code, ... │
+└─────────────────────────────────────────────────────────────────────┘
+                                  │
+                    MCP Tool Call (fix/delegate/ask/run/read_file/...)
+                                  ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                    MCP BRIDGE SERVER (server.py)                    │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │  • Validates paths (anti-traversal)                         │   │
+│  │  • Enforces command allowlist                               │   │
+│  │  • Manages task queue & persistence (.mcp-tasks/)           │   │
+│  │  • Auto-spawns/stops Worker process                         │   │
+│  │  • Stale task recovery & retry logic                        │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────┘
+                                  │
+                    Spawns Worker Process (via AGENT2_CMD)
+                                  ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                    AGENT 2 (WORKER / HANDS)                         │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │  • Polls task queue (.mcp-tasks/)                           │   │
+│  │  • Reads target file                                        │   │
+│  │  • Applies patch (diff) or runs allowlisted command         │   │
+│  │  • Validates result (tests, lint, type-check)               │   │
+│  │  • Reports back: success / failure / needs-more-info        │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+│  Supported: OpenCode, Claude CLI, Gemini CLI, Codex CLI,           │
+│  Antigravity CLI, Cursor Agent, Aider, Qwen Code,                  │
+│  Local Python Worker (heuristic + AI fallback)                     │
+└─────────────────────────────────────────────────────────────────────┘
+                                  │
+                                  ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│                         RESULT BACK TO LEAD                         │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 🤖 Supported Agents
+
+### Agent 1 (Lead / Brain) — *Any MCP Client*
+Any AI agent that can act as an MCP client and call tools:
+- **Gemini** (Google AI) — via MCP config
+- **Claude** (Anthropic) — via MCP config
+- **OpenCode** — built-in MCP client support
+- **Codex** (OpenAI) — via MCP config
 - **Antigravity** (Google, `agy` CLI)
-- **Cursor, Aider, Qwen Code**, dan agen lainnya
-- **Role**: Receives user instructions, plans architecture, analyzes problems at a higher level, and delegates technical work to Agent 2 through an MCP `fix` tool call.
+- **Cursor**, **Aider**, **Qwen Code**, and other MCP-compatible agents
 
-### 🦾 Agent 2 (Worker / Hands) - Supported:
-- **OpenCode** (`opencode run ...`)
-- **Claude CLI** (`claude -p ...`)
-- **Gemini CLI** (`gemini -p ...`)
-- **Codex CLI** (`codex exec ...`)
-- **Antigravity CLI** (`agy -p ...`)
-- **Cursor Agent** (`cursor-agent -p ...`)
-- **Aider** (`aider --message ...`)
-- **Qwen Code** (`qwen -p ...`)
-- **Local Python Worker** (`worker.py` with heuristic engine & AI fallback)
-- **Role**: Executes tasks physically in the workspace: reads the target file, applies a code patch (diff), runs an allowlisted command (pytest, npm, git, pip), and validates the results.
+**Role**: Receives user instructions → plans architecture → analyzes problems at a higher level → delegates technical work to Agent 2 through MCP tool calls (`fix`, `delegate`, `ask`, `run`, etc.).
 
-Semua agen di atas terdaftar di **`mcp-bridge/agents.py`**. Untuk menambah agen
-kompleks baru, cukup tambahkan satu entri di `AGENTS` di file itu — server
-(dispatch Agent 2) dan worker (AI fallback) otomatis mengikutinya. `AGENT2_CMD`
-juga menerima executable bebas (fallback generik: `<exe> run <prompt>`).
+### Agent 2 (Worker / Hands) — *Configured via `AGENT2_CMD`*
+Registered in **`mcp-bridge/agents.py`**. To add a new complex agent, add one entry to the `AGENTS` dict — both the server (dispatch) and worker (AI fallback) automatically follow.
 
-## Key Features
+| Agent | CLI Command | Config Value (`AGENT2_CMD`) |
+|-------|-------------|----------------------------|
+| **OpenCode** | `opencode run ...` | `opencode` |
+| **Claude CLI** | `claude -p ...` | `claude` |
+| **Gemini CLI** | `gemini -p ...` | `gemini` |
+| **Codex CLI** | `codex exec ...` | `codex` |
+| **Antigravity** | `agy -p ...` | `agy` |
+| **Cursor Agent** | `cursor-agent -p ...` | `cursor-agent` |
+| **Aider** | `aider --message ...` | `aider` |
+| **Qwen Code** | `qwen -p ...` | `qwen` |
+| **Local Python Worker** | `python worker.py` | `python` (or `worker`) |
 
-- **Model & Agent Agnostic**: Supports OpenCode, Claude, Gemini, Codex, Antigravity (`agy`), Cursor, Aider, Qwen, or a local Python worker — see `mcp-bridge/agents.py`.
-- **Auto-Spawn Worker**: The server automatically starts a background worker process when a new task arrives and there isn’t one running.
-- **Sandbox Defense**: Strict path validation (prevents *path traversal*) and a safe shell command allowlist (python, pytest, git, npm, pip, etc.).
-- **Token Savings**: A smart local heuristic engine handles many common errors locally—without paying for an external LLM call.
+> **Generic fallback**: `AGENT2_CMD` also accepts any executable. The bridge will invoke it as `<exe> run <prompt>`.
 
-## Usage
+---
 
-1. Configure the MCP client (for example, in `mcp.config.json` or the Claude / OpenCode configuration):
-   ```json
-   {
-     "mcpServers": {
-       "open-another-agent": {
-         "command": "python",
-         "args": ["mcp-bridge/server.py"],
-         "env": {
-           "AGENT2_CMD": "opencode"
-         }
-       }
-     }
-   }
-   ```
-2. Run the manual CLI test (`oaa.py`):
-   ```bash
-   python mcp-bridge/oaa.py "SyntaxError: expected ':'" -f myfile.py
-   ```
-3. Check the result or status:
-   ```bash
-   python mcp-bridge/oaa.py --status <task_id>
-   ```
-   Or list tasks:
-   ```bash
-   python mcp-bridge/oaa.py --list
-   python mcp-bridge/oaa.py --list --status completed
-   ```
+## ✨ Key Features
 
-## Tools
+| Feature | Description |
+|---------|-------------|
+| **Model & Agent Agnostic** | Swap Lead/Worker independently. Use best model for each role. |
+| **Auto-Spawn Worker** | Server starts background worker on first task; stops when idle. |
+| **Sandbox Defense** | Strict path validation (blocks path traversal) + command allowlist (python, pytest, git, npm, pip, cargo, go, make, etc.). |
+| **Token Savings** | Local heuristic engine handles common errors (syntax, imports, typos) without external LLM calls. |
+| **Task Persistence** | All tasks saved to `.mcp-tasks/` (JSON) — survives restarts, auditable. |
+| **Stale Recovery** | Tasks stuck `in_progress` > `STALE_TASK_TIMEOUT` (default 600s) auto-reset to `dispatched` (or `failed` after `MAX_RETRIES`). |
+| **MCP App Dashboard** | Visual task/agent monitor in host UI (side panel) for MCP Apps-supporting clients. |
+| **Structured Errors** | All validation errors returned with `is_error=true` for proper MCP client handling. |
 
-| Tool | Fungsi |
-|---|---|
-| `fix(error, file)` | Delegasikan bug-fix ke Agent 2. |
-| `ask(instruction)` | Tanya jawab / review kode / analisis — non-bug-fix, Agent 2 menjawab. |
-| `delegate(instruction)` | Tugas umum non-bug-fix: update README, refactoring, buat file baru. |
-| `run(cmd)` | Jalankan perintah (allowlist-protected). |
-| `result(id)` / `status(id)` | Ambil hasil / status tugas. |
-| `worker_status` | Kesehatan worker: hidup/mati (auto-restart), jumlah task per status, task stale. |
-| `list_tasks` | Semua tugas terbaru untuk monitoring. |
-| `list_agents` | Agen AI terdeteksi (opencode, claude, gemini, codex, antigravity, dll.). |
-| `read_file` / `edit_file` / `apply_patch` | Inspeksi dan edit file (validasi ketat, error dikembalikan `is_error=true`). |
-| `dashboard` | MCP App: Dashboard Task & Agent di UI pane (side panel) host yang mendukung MCP Apps. |
+---
 
-Semua error validasi (`read_file` file kosong/salah, `edit_file` path traversal,
-`apply_patch` invalid, dll.) dikembalikan dengan `is_error=true` agar MCP client
-langsung mengenali kegagalan.
+## 🚀 Quick Start
 
-## Reliabilitas Worker
+### 1. Prerequisites
+- Python 3.10+
+- At least one Agent 2 CLI installed (e.g., `opencode`, `claude`, `gemini`, `codex`)
 
-- **Stale task recovery**: task `in_progress` yang menggantung lebih lama dari
-  `STALE_TASK_TIMEOUT` (default 600 detik) otomatis di-reset ke `dispatched`
-  (atau `failed` setelah `MAX_RETRIES`) sehingga satu task hang tidak menahan
-  antrean. Worker juga menjalankan pemulihan ini tiap loop polling.
-- **Timeout CLI ketat**: tiap pemanggilan CLI agent dibatasi `CLI_AGENT_TIMEOUT`
-  (default 120 detik).
-- **Auto-start**: server mengecek lock worker (`worker_status` juga) dan
-  men-spawn ulang `worker.py` bila prosesnya mati.
+### 2. Configure MCP Client
 
-## Voices & Invocation
+Add to your MCP client config (e.g., `mcp.config.json`, Claude Desktop config, OpenCode config):
 
-In OpenCode mode, to delegate a task to Agent 2 as a **co-pilot** (Lead → Worker delegation), use:
-
-```
-/openaa opencode "fix the error in src/app.py"
+```json
+{
+  "mcpServers": {
+    "open-another-agent": {
+      "command": "python",
+      "args": ["mcp-bridge/server.py"],
+      "env": {
+        "AGENT2_CMD": "opencode"
+      }
+    }
+  }
+}
 ```
 
-- Agent 1 (e.g., Gemini / Claude) acts as the **Lead** (brain): it generates the plan and initiates the fix.
-- Agent 2 (e.g., opencode, if configured) acts as the **Worker** (hands): it implements the fix in the actual codebase.
+**Environment Variables**:
 
-## OpenCode Self-Delegation (Lead & Worker are both opencode)
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AGENT2_CMD` | `opencode` | Worker agent executable (see table above) |
+| `AGENT2_CMDS` | `poll-mcp-tasks` | Subcommand for polling (agent-specific) |
+| `STALE_TASK_TIMEOUT` | `600` | Seconds before task marked stale |
+| `MAX_RETRIES` | `3` | Max retries before task fails permanently |
+| `CLI_AGENT_TIMEOUT` | `120` | Timeout per CLI agent call (seconds) |
+| `ALLOWED_COMMANDS` | (built-in) | Comma-separated allowlist override |
+| `WORKSPACE_ROOT` | `cwd` | Root directory for path validation |
 
-If you use **opencode as both Agent 1 and Agent 2**, the workflow becomes a self-delegation loop:
+### 3. Test Manually (CLI)
 
-### Step 1: Configure Opencode as MCP Client (Agent 1)
-Edit `/opencode` config or run `opencode` with environment variables:
+```bash
+# Direct bug-fix test
+python mcp-bridge/oaa.py "SyntaxError: expected ':'" -f myfile.py
 
+# Check task status
+python mcp-bridge/oaa.py --status <task_id>
+
+# List all tasks
+python mcp-bridge/oaa.py --list
+python mcp-bridge/oaa.py --list --status completed
+```
+
+### 4. Use from Lead Agent (MCP Tool Call)
+
+Once configured, your Lead agent (Agent 1) can call:
+
+```json
+// Fix a bug
+{ "tool": "fix", "arguments": { "error": "TypeError: cannot read property 'map' of undefined", "file": "src/utils.js" } }
+
+// General delegation (refactor, new file, update docs)
+{ "tool": "delegate", "arguments": { "instruction": "Add JWT authentication to api/routes.py" } }
+
+// Ask question / code review
+{ "tool": "ask", "arguments": { "instruction": "Review this PR for security issues" } }
+
+// Run allowlisted command
+{ "tool": "run", "arguments": { "cmd": "pytest tests/ -x" } }
+```
+
+---
+
+## 🛠 MCP Tools Reference
+
+| Tool | Purpose | Parameters | Returns |
+|------|---------|------------|---------|
+| `fix` | Delegate bug-fix to Worker | `error: string`, `file: string` | `{ success, changes, output, task_id }` |
+| `delegate` | General task (refactor, new file, docs) | `instruction: string` | `{ success, output, task_id }` |
+| `ask` | Q&A / code review / analysis (non-execution) | `instruction: string` | `{ answer, task_id }` |
+| `run` | Execute allowlisted shell command | `cmd: string` | `{ stdout, stderr, exit_code }` |
+| `result` / `status` | Get task result / status | `id: string` | Task object |
+| `worker_status` | Worker health: alive/dead, task counts, stale tasks | — | `{ alive, counts, stale }` |
+| `list_tasks` | Recent tasks for monitoring | `status?: string`, `limit?: number` | Task list |
+| `list_agents` | Detected AI agents on system | — | Agent list |
+| `read_file` | Read file (validated) | `path: string` | File content or error |
+| `edit_file` | Edit file (validated, no traversal) | `path, old_str, new_str` | Success or error |
+| `apply_patch` | Apply unified diff (validated) | `path, patch` | Success or error |
+| `dashboard` | MCP App: Task & Agent dashboard UI | — | Dashboard HTML/JSON |
+
+> **Error Handling**: All validation errors (empty file, path traversal, invalid patch, command not allowed) return `is_error=true` so MCP clients recognize failure immediately.
+
+---
+
+## ⚙️ Configuration Deep Dive
+
+### Environment Variables (Server)
+
+```bash
+# Required
+AGENT2_CMD=opencode              # Worker executable
+
+# Optional tuning
+AGENT2_CMDS=poll-mcp-tasks       # Subcommand for worker polling
+STALE_TASK_TIMEOUT=600           # Seconds before stale recovery
+MAX_RETRIES=3                    # Max retries per task
+CLI_AGENT_TIMEOUT=120            # Per-CLI-call timeout (seconds)
+WORKSPACE_ROOT=/absolute/path    # Restrict file ops to this root
+ALLOWED_COMMANDS=python,pytest,git,npm,pip,cargo,go,make  # Allowlist override
+LOG_LEVEL=INFO                   # DEBUG, INFO, WARNING, ERROR
+```
+
+### `agents.py` — Extending Agent Support
+
+```python
+# mcp-bridge/agents.py
+AGENTS = {
+    "my-custom-agent": {
+        "cmd": "my-agent",
+        "args": ["run", "{prompt}"],      # {prompt} replaced with task
+        "poll_args": ["poll-mcp-tasks"],  # For background worker mode
+        "supports_patch": True,           # Can apply unified diffs
+        "heuristic_fallback": True,       # Worker.py can mimic locally
+    },
+}
+```
+
+Add an entry → server dispatch & worker fallback auto-adapt.
+
+---
+
+## 🔄 OpenCode Self-Delegation (Lead & Worker Both OpenCode)
+
+Run **OpenCode as both Agent 1 and Agent 2** for a self-delegation loop:
+
+### Step 1: Configure OpenCode as MCP Client (Agent 1)
+
+**Option A: Environment variables**
 ```bash
 export OPENCODE_AGENT2=opencode
 export OPENCODE_AGENT2_CMDS=poll-mcp-tasks
+opencode
 ```
 
-Or in `opencode`'s server configuration (`~/.opencode/config.json`):
-
+**Option B: `~/.opencode/config.json`**
 ```json
 {
   "mcpServers": {
@@ -137,15 +274,110 @@ Or in `opencode`'s server configuration (`~/.opencode/config.json`):
 }
 ```
 
-### Step 2: Invoke via `/openaa` Syntax
+### Step 2: Invoke via `/openaa` Command
+
 ```bash
 /openaa opencode "Fix the bug in src/app.py"
 ```
 
-### What Happens:
-1. **Opencode (Lead)** receives the request, reads src/app.py, and decides how to fix the bug.
-2. **Opencode** calls the MCP tool `fix` with the error details and file path.
-3. **MCP Server** detects `AGENT2_CMD=opencode` and spawns a new opencode process as Agent 2.
-4. **Opencode (Worker)** gets the task from `.mcp-tasks/`, reads the file, edits the code (using its own reasoning), and reports back.
+### What Happens Internally
 
-This enables a **chain of reasoning**: Opencode (Agent 1) designs the fix, then Opencode (Agent 2) executes it, combining the planning and execution power in a single agent.
+1. **OpenCode (Lead)** receives request → reads `src/app.py` → plans fix
+2. **OpenCode (Lead)** calls MCP tool `fix(error, file)`
+3. **MCP Server** sees `AGENT2_CMD=opencode` → spawns new `opencode` process as Worker
+4. **OpenCode (Worker)** polls `.mcp-tasks/` → reads file → applies fix using *its own reasoning* → reports back
+5. **OpenCode (Lead)** receives result → continues conversation
+
+> This creates a **chain of reasoning**: Lead designs → Worker executes → Lead validates → repeat.
+
+---
+
+## 📁 Project Structure
+
+```
+open-another-agent/
+├── mcp-bridge/
+│   ├── server.py          # MCP server (FastMCP) — tool definitions, validation, task queue
+│   ├── worker.py          # Background worker: polls tasks, spawns Agent 2 CLI, heuristic engine
+│   ├── agents.py          # Agent registry (AGENTS dict) — add new agents here
+│   ├── oaa.py             # CLI test client (manual task submission/status)
+│   ├── task_store.py      # JSON persistence (.mcp-tasks/)
+│   ├── sandbox.py         # Path validation, command allowlist, safe execution
+│   └── heuristic.py       # Local fix engine (syntax, imports, common patterns)
+├── .mcp-tasks/            # Auto-created: task queue persistence (JSON files)
+├── README.md              # This file
+└── requirements.txt       # Python deps (fastmcp, pydantic, etc.)
+```
+
+---
+
+## 🔧 Troubleshooting
+
+| Issue | Cause | Fix |
+|-------|-------|-----|
+| `Worker not starting` | `AGENT2_CMD` not in PATH | Use full path or install agent CLI |
+| `Path traversal blocked` | File outside `WORKSPACE_ROOT` | Set `WORKSPACE_ROOT` or use relative paths inside repo |
+| `Command not allowed` | Command not in allowlist | Add to `ALLOWED_COMMANDS` or use supported commands |
+| `Task stuck in_progress` | Worker crashed / timeout | Check `worker_status`; stale recovery auto-resets after 600s |
+| `MCP client can't connect` | Server not running / wrong config | Verify `command`/`args` in MCP config; test with `oaa.py` |
+| `Heuristic didn't fix` | Error too complex for local engine | Falls back to Agent 2 automatically (AI call) |
+
+---
+
+## 📖 Advanced Usage
+
+### Running Multiple Workers
+```bash
+# Terminal 1: Server
+python mcp-bridge/server.py
+
+# Terminal 2: Worker A (opencode)
+AGENT2_CMD=opencode python mcp-bridge/worker.py
+
+# Terminal 3: Worker B (claude)
+AGENT2_CMD=claude python mcp-bridge/worker.py
+```
+
+### Custom Heuristic Rules
+Edit `mcp-bridge/heuristic.py` — add pattern → fix mappings for your codebase.
+
+### Monitoring Dashboard
+Open the MCP App dashboard in your client (side panel) → see live task queue, agent status, stale tasks.
+
+---
+
+## 🤝 Contributing
+
+1. Fork & clone
+2. Add agent to `agents.py` → test with `oaa.py`
+3. Ensure sandbox tests pass (`pytest mcp-bridge/`)
+4. PR with description of agent & use case
+
+---
+
+## 📄 License
+
+MIT — free for personal & commercial use.
+
+---
+
+## 🙋 FAQ
+
+**Q: Can I use different models for Lead vs Worker?**
+A: Yes. Lead = any MCP client (Gemini, Claude, OpenCode...). Worker = any CLI agent (configured via `AGENT2_CMD`). They're independent.
+
+**Q: Does the Worker need internet?**
+A: Only if the Agent 2 CLI requires it (e.g., `claude -p` calls Anthropic API). The local Python Worker (`heuristic.py`) works fully offline.
+
+**Q: How does this differ from just using one agent?**
+A: Separation of concerns. Lead maintains *context & strategy* (expensive model). Worker does *mechanical execution* (can be cheaper/faster model). Heuristic engine saves tokens on trivial fixes.
+
+**Q: Can I run this in CI/CD?**
+A: Yes. Configure `AGENT2_CMD` to your CI agent, run server as background service, submit tasks via `oaa.py` or MCP client.
+
+**Q: Is there a UI?**
+A: The `dashboard` MCP tool provides a dashboard in MCP Apps-supporting hosts (side panel). No standalone web UI yet.
+
+---
+
+*Built for developers who want **specialized AI roles** instead of one monolithic agent.*

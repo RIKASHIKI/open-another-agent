@@ -107,7 +107,7 @@ class TestAnalyzeErrorAndGenerateFix:
         result = self.worker.analyze_error_and_generate_fix(task)
         assert "patch" in result
 
-    def test_file_not_found_error_generates_mkdir_touch(self):
+    def test_file_not_found_error_generates_patch(self):
         task = {
             "error": "FileNotFoundError: [Errno 2] No such file or directory: 'data/config.json'",
             "file": "main.py",
@@ -115,10 +115,10 @@ class TestAnalyzeErrorAndGenerateFix:
         }
         result = self.worker.analyze_error_and_generate_fix(task)
         assert result["confidence"] >= 0.7
-        assert len(result["commands"]) == 1
-        assert "mkdir" in result["commands"][0] or "touch" in result["commands"][0]
+        assert "patch" in result
+        assert "data/config.json" in result["patch"]
 
-    def test_permission_error_generates_chmod(self):
+    def test_permission_error_generates_python_chmod(self):
         task = {
             "error": "PermissionError: [Errno 13] Permission denied: 'script.sh'",
             "file": "script.sh",
@@ -127,7 +127,9 @@ class TestAnalyzeErrorAndGenerateFix:
         result = self.worker.analyze_error_and_generate_fix(task)
         assert result["confidence"] >= 0.7
         assert len(result["commands"]) == 1
-        assert "chmod" in result["commands"][0]
+        assert "python" in result["commands"][0]
+        assert "os.chmod" in result["commands"][0]
+        assert "0o755" in result["commands"][0]
 
     def test_attribute_error_generates_patch(self):
         Path("test.py").write_text("obj.nonexistent\n")

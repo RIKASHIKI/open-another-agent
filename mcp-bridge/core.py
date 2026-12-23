@@ -32,6 +32,9 @@ def set_workspace_root(path: Path) -> None:
 # Backward compatibility
 WORKSPACE_ROOT = get_workspace_root()
 
+# Config (env-overridable)
+MAX_RETRIES_LIMIT = int(os.environ.get("MAX_RETRIES", "3"))
+
 # Allowlist untuk command yang aman
 ALLOWED_COMMANDS = {
     "python", "python3", "pip", "pip3",
@@ -406,9 +409,6 @@ def list_all_tasks() -> list[dict]:
         })
     out.sort(key=lambda t: t.get("created_at", ""), reverse=True)
     return out
-
-
-MAX_RETRIES_LIMIT = int(os.environ.get("MAX_RETRIES", "3"))
 
 
 # --- Atomic task claiming (multi-worker aman) ---
