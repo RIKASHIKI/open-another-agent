@@ -14,6 +14,8 @@ Tools:
 - read_file: Baca isi file (untuk Agent 1 inspect).
 - edit_file: Edit file langsung (untuk Agent 2 apply fix).
 - apply_patch: Apply unified diff patch ke file (untuk Agent 2).
+- worker_control: Kill/auto-stop proses bridge (stop_idle/stop_all/status).
+- kill_task: Bunuh pohon proses yang mengerjakan task tertentu + tandai 'killed'.
 """
 
 import asyncio
@@ -48,6 +50,7 @@ from mcp.types import (
 )
 import mcp.server.stdio
 
+import process_registry
 from agents import make_dispatch_args, list_available_agents
 from core import (
     ALLOWED_COMMANDS,
@@ -66,6 +69,8 @@ from core import (
     set_tasks_dir,
     acquire_file_lock,
     release_file_lock,
+    write_task_proc,
+    kill_task as core_kill_task,
 )
 
 logger = setup_logging("open-another-agent.server")
@@ -129,7 +134,7 @@ def ensure_worker_running(worker_id: str | None = None, role: str | None = None)
         if role:
             env["WORKER_ROLE"] = role
         worker_script = str(Path(__file__).parent / "worker.py")
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, worker_script],
             cwd=str(Path(__file__).parent),
             stdout=subprocess.DEVNULL,
@@ -138,7 +143,10 @@ def ensure_worker_running(worker_id: str | None = None, role: str | None = None)
             start_new_session=True if os.name != "nt" else False,
             env=env,
         )
-        return {"running": False, "pid": None, "restarted": True}
+        # Catat ke registry reaper: worker ini bisa auto-stop saat idle dan
+        # direkap bila mati (tak ada lagi proses yatim / lock zombie).
+        pid = process_registry.register(proc, "worker", tag=worker_id or "default", owner="server")
+        return {"running": False, "pid": pid, "restarted": True}
     except Exception as e:
         logger.warning(f"Failed to start worker: {e}")
         return {"running": False, "pid": None, "restarted": False, "error": str(e)}
@@ -216,7 +224,7 @@ def dispatch_task(task_type: str, arguments: dict) -> CallToolResult:
                     agent_cmd, task_id, core_request,
                     task["file"], task["context"], tasks_dir_str,
                 )
-                subprocess.Popen(
+                agent_proc = subprocess.Popen(
                     argv,
                     cwd=os.getcwd(),
                     stdout=subprocess.DEVNULL,
@@ -224,8 +232,20 @@ def dispatch_task(task_type: str, arguments: dict) -> CallToolResult:
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
                     start_new_session=True if os.name != "nt" else False,
                 )
+                # Registry: proses CLI agent tercatat agar reaper bisa
+                # membersihkan record-nya saat selesai (bukan yatim).
+                agent_pid = process_registry.register(agent_proc, "agent", tag=agent_cmd, owner=task_id)
+                if agent_pid:
+                    # Sidecar .proc: kill_task() bisa membunuh pohon proses ini.
+                    write_task_proc(task_id, agent_pid)
         except Exception as e:
             logger.warning(f"Failed to trigger Agent 2: {e}")
+        # Reaper: auto-stop worker idle + rekap proses mati + prune task lama
+        # (throttle internal, tak membebani tiap dispatch).
+        try:
+            process_registry.run_sweep()
+        except Exception as e:
+            logger.warning(f"Reaper sweep failed: {e}")
 
     return _json({
         "id": task_id,
@@ -481,6 +501,32 @@ TOOLS = [
         },
     ),
     Tool(
+        name="worker_control",
+        description="Kill/auto-stop proses bridge. action: 'stop_idle' = stop sekarang semua worker idle (auto-stop paksa), 'stop_all' = stop semua worker terdaftar, 'status' = daftar proses terdaftar + status reaper.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["stop_idle", "stop_all", "status"],
+                    "description": "stop_idle (default): stop worker idle; stop_all: stop semua worker terdaftar; status: lihat registry & reaper",
+                    "default": "status",
+                },
+            },
+        },
+    ),
+    Tool(
+        name="kill_task",
+        description="Bunuh proses (+ SELURUH pohon anak-nya) yang sedang mengerjakan task tertentu (agent CLI / worker). Task ditandai 'killed' agar tidak di-claim ulang. Gunakan untuk menghentikan kerja Agent 2 yang macet/hang.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "ID task yang ingin di-kill"},
+            },
+            "required": ["id"],
+        },
+    ),
+    Tool(
         name="read_file",
         description="Baca isi file (untuk inspeksi).",
         inputSchema={
@@ -641,15 +687,49 @@ async def handle_call_tool(
             counts[t["status"]] = counts.get(t["status"], 0) + 1
             if t["status"] == "in_progress" and (t.get("age_seconds") or 0) > STALE_TASK_TIMEOUT:
                 stale.append({"id": t["id"], "age_seconds": t["age_seconds"]})
+        reaper = process_registry.run_sweep()
+        if reaper.get("skipped"):
+            reaper = dict(process_registry.LAST_SWEEP, skipped=True)
         return _json({
             "worker": health,
             "workers": list_worker_instances(),
+            "registry": process_registry.registry_status(),
+            "reaper": reaper,
             "tasks_by_status": counts,
             "total_tasks": len(tasks),
             "stale_in_progress": stale,
             "stale_timeout_seconds": STALE_TASK_TIMEOUT,
             "recent_tasks": tasks[:10],
         })
+
+    if name == "worker_control":
+        action = arguments.get("action", "status")
+        if action == "stop_idle":
+            stopped = process_registry.stop_idle_workers()
+            return _json({
+                "stopped": stopped,
+                "idle_timeout_seconds": process_registry.IDLE_TIMEOUT,
+                "note": "Worker idle sudah di-stop. Task baru akan auto-spawn worker lagi saat dispatch.",
+            })
+        if action == "stop_all":
+            stopped = process_registry.stop_all_workers()
+            return _json({
+                "stopped": stopped,
+                "note": "Semua worker terdaftar di-stop. Worker akan di-spawn ulang saat task baru di-dispatch.",
+            })
+        if action == "status":
+            return _json({
+                **process_registry.registry_status(),
+                "last_sweep": process_registry.LAST_SWEEP,
+            })
+        return _error(f"action tidak dikenal: {action} (pakai stop_idle/stop_all/status)")
+
+    if name == "kill_task":
+        task_id = arguments.get("id", "")
+        if not task_id:
+            return _error("Parameter 'id' wajib diisi untuk tool kill_task")
+        res = core_kill_task(task_id)
+        return _json(res)
 
     if name == "list_tasks":
         return _json({"tasks": list_all_tasks()})

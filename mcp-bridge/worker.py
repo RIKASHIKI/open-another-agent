@@ -44,6 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
+import process_registry
 from agents import AGENTS
 from core import (
     ALLOWED_COMMANDS,
@@ -62,6 +63,10 @@ from core import (
     STALE_TASK_TIMEOUT,
     TASKS_DIR,
     get_tasks_dir,
+    spawn_tracked,
+    kill_process_tree,
+    write_task_proc,
+    remove_task_proc,
     claim_task,
     release_claim,
     clean_stale_claims,
@@ -180,19 +185,31 @@ Only output the JSON, no extra text. Use allowlisted commands only: python, pip,
         agent = agent_key if agent_key in AGENTS else None
         if agent:
             argv = AGENTS[agent]["call_args"](prompt)
+            # Use shell=True on Windows to resolve .cmd/.ps1 shims properly.
+            # spawn_tracked + kill_process_tree: saat timeout, SELURUH pohon
+            # (cmd.exe + CLI agent + anak2nya) dibersihkan — subprocess.run
+            # biasa hanya membunuh anak langsung dan meninggalkan yatim
+            # (ini salah satu akar masalah CPU/disk/memori 100%).
             try:
-                result = subprocess.run(
+                proc = spawn_tracked(
                     argv,
                     capture_output=True,
                     text=True,
-                    timeout=CLI_AGENT_TIMEOUT,
+                    shell=(os.name == "nt"),
                 )
-            except subprocess.TimeoutExpired:
-                logger.warning(f"AI agent {agent} timed out after {CLI_AGENT_TIMEOUT}s")
+                try:
+                    out, err = proc.communicate(timeout=CLI_AGENT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    kill_process_tree(proc, force=True)
+                    logger.warning(f"AI agent {agent} timed out after {CLI_AGENT_TIMEOUT}s (pohon dibersihkan)")
+                    return None
+                result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
+            except Exception as e:
+                logger.warning(f"AI agent {agent_key} failed to spawn: {e}")
                 return None
         else:
             return None
-        
+
         if result.returncode == 0 and result.stdout.strip():
             # Try to parse JSON from output
             output = result.stdout.strip()
@@ -875,6 +892,7 @@ def process_task(task: dict) -> bool:
         logger.warning(f"Task {task_id} max retries exceeded, skipping")
         task["status"] = "failed"
         task["result"] = f"Max retries ({MAX_RETRIES}) exceeded"
+        task["completed_at"] = datetime.now().isoformat()
         write_task_atomic(task)
         return True
 
@@ -888,6 +906,9 @@ def process_task(task: dict) -> bool:
         task["retry_count"] = retry_count
         task["worker"] = OWNER_ID
         write_task_atomic(task)
+        # Catat PID worker di sidecar .proc agar kill_task() bisa menemukan
+        # + membunuh pohon proses yang sedang mengerjakan task ini.
+        write_task_proc(task_id, os.getpid())
 
         logger.info(f"Processing {task_id}: {task.get('file','')} "
                     f"(role={WORKER_ROLE or 'generic'}, retry: {retry_count})")
@@ -911,6 +932,7 @@ def process_task(task: dict) -> bool:
         return True
     finally:
         release_claim(task_id, OWNER_ID)
+        remove_task_proc(task_id)
 
 
 def main():
@@ -940,6 +962,7 @@ def main():
     signal.signal(signal.SIGTERM, signal_handler)
 
     pool = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="oaatask")
+    my_pid = os.getpid()
     try:
         while True:
             # Bersihkan klaim stale: klaim milik worker mati (killed) dihapus
@@ -959,6 +982,14 @@ def main():
             tasks = [load_task(p) for p in list_dispatched_tasks()]
             tasks = [t for t in tasks if task_matches_role(t)]
 
+            # Registry reaper: laporkan busy/idle agar worker idle bisa
+            # auto-ter-kill (anti CPU/memori membludak). Worker manual tanpa
+            # record tak terpengaruh — mark_* no-op.
+            if tasks:
+                process_registry.mark_busy(my_pid)
+            else:
+                process_registry.mark_idle(my_pid)
+
             # Eksekusi paralel: semua task cocok diklaim & dikerjakan pool
             # (Makima MAX_WORKERS task sekaligus per iterasi polling).
             futures = [pool.submit(process_task, t) for t in tasks]
@@ -967,6 +998,22 @@ def main():
                     fut.result()
                 except Exception as e:
                     logger.error(f"Task worker thread failed: {e}")
+
+            # Reaper: auto-stop idle, rekap proses mati, bersihkan lock,
+            # prune task lama (throttle internal OAA_SWEEP_INTERVAL).
+            try:
+                sweep = process_registry.run_sweep()
+                if not sweep.get("skipped"):
+                    for note in (
+                        [f"auto-stopped idle worker pid {s['pid']} ({s.get('tag')})" for s in sweep.get("stopped", [])]
+                        + [f"reaped dead pid {p}" for p in sweep.get("reaped", [])]
+                        + [f"removed dead lock {n}" for n in sweep.get("locks_removed", [])]
+                    ):
+                        logger.info(f"Reaper: {note}")
+                    if sweep.get("pruned_tasks"):
+                        logger.info(f"Reaper: pruned {sweep['pruned_tasks']} task file lama")
+            except Exception as e:
+                logger.warning(f"Reaper sweep failed: {e}")
 
             time.sleep(POLL_INTERVAL)
     finally:

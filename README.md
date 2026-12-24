@@ -204,7 +204,11 @@ Once configured, your Lead agent (Agent 1) can call:
 | `read_file` | Read file (validated) | `path: string` | File content or error |
 | `edit_file` | Edit file (validated, no traversal) | `path, old_str, new_str` | Success or error |
 | `apply_patch` | Apply unified diff (validated) | `path, patch` | Success or error |
+| `dispatch_batch` | Dispatch banyak task sekaligus | `tasks: [...]` | `{ task_ids, count }` |
+| `results` | Ambil hasil banyak task sekaligus | `ids: [...]`, `timeout?: number` | List hasil |
 | `dashboard` | MCP App: Task & Agent dashboard UI | — | Dashboard HTML/JSON |
+| `worker_control` | Kill/auto-stop proses bridge | `action: stop_idle \| stop_all \| status` | `{ stopped, ... }` |
+| `kill_task` | Bunuh pohon proses pemilik task + tandai `killed` | `id: string` | `{ killed, pid, detail }` |
 
 > **Error Handling**: All validation errors (empty file, path traversal, invalid patch, command not allowed) return `is_error=true` so MCP clients recognize failure immediately.
 
@@ -226,6 +230,31 @@ CLI_AGENT_TIMEOUT=120            # Per-CLI-call timeout (seconds)
 WORKSPACE_ROOT=/absolute/path    # Restrict file ops to this root
 ALLOWED_COMMANDS=python,pytest,git,npm,pip,cargo,go,make  # Allowlist override
 LOG_LEVEL=INFO                   # DEBUG, INFO, WARNING, ERROR
+```
+
+#### Process Control & Auto-Stop (`OAA_*`)
+
+Proses yang di-spawn bridge (worker + CLI Agent 2) dicatat di
+`<tasks_dir>/.processes/<pid>.json` (registry). Reaper otomatis:
+worker idle > timeout dibunuh, record proses mati dihapus, lock zombie
+dibersihkan, task final yang tua di-prune — semua dengan throttle.
+
+```bash
+OAA_AUTOSTOP=1          # auto-stop worker idle (1 aktif, 0 off)
+OAA_IDLE_TIMEOUT=300    # detik menganggur sebelum worker di-kill
+OAA_TASK_TTL=7          # hari; task final lebih tua dari ini dihapus
+OAA_SWEEP_INTERVAL=60   # detik; jarak minimum antar sweep reaper
+OAA_PID_ALIVE_TTL=2     # detik; cache cek-hidup PID (anti tasklist tiap poll)
+```
+
+Kill manual / darurat:
+
+```bash
+python mcp-bridge/oaa.py --stop-idle   # stop worker idle sekarang
+python mcp-bridge/oaa.py --stop-all    # stop semua worker terdaftar
+python mcp-bridge/oaa.py --kill <id>   # bunuh pohon proses pemilik task
+python mcp-bridge/oaa.py --registry    # lihat proses bridge yang tercatat
+python mcp-bridge/oaa.py --clean       # rekap: buang record mati + lock zombie + prune task
 ```
 
 ### `agents.py` — Extending Agent Support
@@ -301,6 +330,7 @@ open-another-agent/
 │   ├── worker.py          # Background worker: polls tasks, spawns Agent 2 CLI, heuristic engine
 │   ├── agents.py          # Agent registry (AGENTS dict) — add new agents here
 │   ├── oaa.py             # CLI test client (manual task submission/status)
+│   ├── process_registry.py # Registry proses + reaper auto-stop/prune (anti resource spike)
 │   ├── task_store.py      # JSON persistence (.mcp-tasks/)
 │   ├── sandbox.py         # Path validation, command allowlist, safe execution
 │   └── heuristic.py       # Local fix engine (syntax, imports, common patterns)
@@ -321,6 +351,24 @@ open-another-agent/
 | `Task stuck in_progress` | Worker crashed / timeout | Check `worker_status`; stale recovery auto-resets after 600s |
 | `MCP client can't connect` | Server not running / wrong config | Verify `command`/`args` in MCP config; test with `oaa.py` |
 | `Heuristic didn't fix` | Error too complex for local engine | Falls back to Agent 2 automatically (AI call) |
+| `CPU/disk/memori 100%` | Proses yatim / worker menumpuk / task lama | Lihat "Resource Spikes" di bawah |
+
+### Resource Spikes (CPU / Disk / Memori Penuh)
+
+Penyebab lama + perbaikannya (semua sudah ditangani otomatis, ada kontrol manual):
+
+| Gejala | Penyebab | Perbaikan |
+|--------|----------|-----------|
+| `cmd.exe`/agent CLI yatim menumpuk | `subprocess.run(timeout=...)` di Windows hanya membunuh anak langsung | Semua spawn kini via `spawn_tracked` + timeout = tree-kill (`taskkill /F /T` di Windows, `killpg` di POSIX) |
+| Worker tak pernah mati | Loop `while True` tanpa exit | Reaper auto-stop worker idle > `OAA_IDLE_TIMEOUT` (default 5 menit, tanpa antrean task) |
+| `tasklist` dipanggil tiap poll | Cek-hidup PID per iterasi polling | `pid_alive` kini di-cache `OAA_PID_ALIVE_TTL` (default 2 detik) |
+| `.mcp-tasks/` tumbuh tanpa batas | File task tak pernah dibersihkan | Prune otomatis: task final > `OAA_TASK_TTL` (default 7 hari) dihapus tiap sweep |
+| `worker*.lock` zombie | Worker mati tak sempat bersihkan lock | `clean_dead_worker_locks` tiap sweep membuang lock milik PID mati |
+| Proses agent per task tak terkendali | Popen dispatch tak tercatat | Setiap spawn worker/agent didaftarkan di registry (`.processes/`); record mati di-reap |
+
+Manual: `python mcp-bridge/oaa.py --clean` (rekap + bersihkan), `--stop-all`
+(berhenti darurat), `--kill <id>` (bunuh pohon proses satu task), `--registry`
+(lihat apa saja yang masih tercatat).
 
 ---
 

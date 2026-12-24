@@ -4,6 +4,7 @@
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -46,6 +47,81 @@ ALLOWED_COMMANDS = {
 
 # Dangerous shell metacharacters to reject
 DANGEROUS_CHARS = {';', '&', '|', '>', '<', '$', '`', '\n', '\r'}
+
+
+# --- Kill pohon proses (anti proses yatim) --------------------------------
+# Akar masalah sumber daya 100%: subprocess.run(timeout=...) di Windows hanya
+# membunuh anak langsung (cmd.exe), cucu-cucunya (pytest, node, CLI agent)
+# menjadi yatim dan menumpuk. Helper di bawah membunuh SELURUH pohon.
+
+
+def spawn_tracked(argv, **kwargs) -> subprocess.Popen:
+    """Spawn proses dengan grup/session sendiri agar kill_process_tree bisa
+    membunuh seluruh pohon.
+
+    POSIX: start_new_session=True (session/grup sendiri -> killpg).
+    Windows: CREATE_NEW_PROCESS_GROUP (grup sendiri; tree-kill via taskkill /T).
+    Nilai eksplisit dari caller tetap diutamakan.
+    """
+    if kwargs.get("creationflags") is None:
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    if kwargs.get("start_new_session") is None:
+        kwargs["start_new_session"] = os.name != "nt"
+    return subprocess.Popen(argv, **kwargs)
+
+
+def kill_process_tree(proc, force: bool = False, timeout: float = 5.0) -> bool:
+    """Bunuh Popen beserta SELURUH pohon anak (anti proses yatim).
+
+    Windows: taskkill /F /T dari root (cmd.exe + cucu-cucunya). force=False
+    memberi kesempatan graceful dulu (terminate root). POSIX: SIGTERM/SIGKILL
+    ke process group (spawn dengan start_new_session). Return True bila
+    pohon sudah mati.
+    """
+    pid = getattr(proc, "pid", None)
+    if pid is None:
+        return True
+    try:
+        if os.name == "nt":
+            if proc.poll() is None and not force:
+                # Graceful dulu: cukup root; anak biasanya ikut menutup.
+                proc.terminate()
+                try:
+                    proc.wait(timeout=timeout)
+                    return True
+                except subprocess.TimeoutExpired:
+                    pass
+            # Paksa + seluruh pohon: taskkill /T membunuh root + keturunan.
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True, text=True, timeout=20,
+            )
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+            return True
+        # POSIX: bunuh seluruh group
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(os.getpgid(pid), sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            if proc.poll() is None:
+                proc.kill()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+# Cache singkat hasil pid_alive: memanggil tasklist tiap poll per klaim
+# (lihat clean_stale_claims) membuat CPU/IO sia-sia. TTL kecil aman karena
+# pengecekan hidup-mati hanya untuk keputusan 'stale' yang toleran delay.
+_PID_ALIVE_CACHE: dict[int, tuple[bool, float]] = {}
+_PID_ALIVE_TTL = float(os.environ.get("OAA_PID_ALIVE_TTL", "2"))  # detik
 
 
 def is_command_allowed(cmd: str) -> bool:
@@ -101,18 +177,22 @@ def run_command_safe(cmd: str, timeout: int = 120, cwd: str | None = None) -> tu
                 shell_cmd = f'"{args[0]}" ' + ' '.join(f'"{arg}"' if ' ' in arg else arg for arg in args[1:])
                 shell_cmd += f' > "{stdout_path}" 2> "{stderr_path}"'
                 
-                res = subprocess.run(
-                    shell_cmd,
-                    shell=True,
-                    timeout=timeout,
-                    cwd=cwd or os.getcwd(),
-                )
-                # Read output from temp files
+                # Popen + timeout manual: saat timeout, SELURUH pohon
+                # (cmd.exe + anak2nya) dibunuh, bukan hanya anak langsung.
+                proc = spawn_tracked(shell_cmd, shell=True, cwd=cwd or os.getcwd())
+                timed_out = False
+                try:
+                    proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    kill_process_tree(proc, force=True)
+                if timed_out:
+                    return -1, f"Timeout after {timeout}s (pohon proses dibersihkan)"
                 with open(stdout_path, 'r') as f:
                     stdout = f.read()
                 with open(stderr_path, 'r') as f:
                     stderr = f.read()
-                return res.returncode, stdout + stderr
+                return proc.returncode, stdout + stderr
             finally:
                 # Clean up temp files
                 try:
@@ -122,16 +202,26 @@ def run_command_safe(cmd: str, timeout: int = 120, cwd: str | None = None) -> tu
                     pass
         else:
             # Normal path - use pipes
-            res = subprocess.run(
+            # spawn_tracked: POSIX => session/grup baru (killpg); Windows =>
+            # grup proses sendiri (taskkill /F /T) sehingga timeout tidak
+            # meninggalkan anak yatim yang memakan CPU/disk.
+            proc = spawn_tracked(
                 args,
-                shell=False,
                 capture_output=True,
                 text=True,
-                timeout=timeout,
                 cwd=cwd or os.getcwd(),
                 close_fds=os.name != "nt",
             )
-            return res.returncode, (res.stdout or "") + (res.stderr or "")
+            timed_out = False
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                kill_process_tree(proc, force=True)
+                out, err = b"", b""
+            if timed_out:
+                return -1, f"Timeout after {timeout}s (pohon proses dibersihkan)"
+            return proc.returncode, (out or "").decode(errors="replace") + (err or "").decode(errors="replace")
     except subprocess.TimeoutExpired:
         return -1, f"Timeout after {timeout}s"
     except Exception as e:
@@ -417,6 +507,111 @@ def _claim_path(task_id: str) -> Path:
     return get_tasks_dir() / f"{task_id}.claim"
 
 
+def task_proc_path(task_id: str) -> Path:
+    return get_tasks_dir() / f"{task_id}.proc"
+
+
+def write_task_proc(task_id: str, pid: int) -> None:
+    """Simpan PID proses yang mengerjakan task (worker/agent) ke sidecar.
+
+    kill_task() membunuh PID ini + pohon anak-nya. Dipanggil server saat
+    spawn agent CLI per task dan worker saat mengambil task."""
+    try:
+        p = task_proc_path(task_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(pid), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def remove_task_proc(task_id: str, pid: int | None = None) -> None:
+    """Hapus sidecar .proc task (saat selesai/dibersihkan). Dengan pid:
+    hanya hapus bila masih milik pid itu (anti race: worker lain sudah ganti)."""
+    try:
+        p = task_proc_path(task_id)
+        if not p.exists():
+            return
+        if pid is not None and str(p.read_text().strip()) != str(pid):
+            return
+        p.unlink()
+    except Exception:
+        pass
+
+
+def kill_task(task_id: str) -> dict:
+    """Bunuh proses (+pohon) yang mengerjakan task_id.
+
+    Membaca sidecar .proc yang disimpan saat task diambil/dispawn; bila ada,
+    pohon proses dibersihkan (agent CLI + anak2nya) lalu task ditandai
+    'killed'. Sidecar dihapus. Return status hasil."""
+    import process_registry
+    proc_file = task_proc_path(task_id)
+    result = {"task": task_id, "killed": False, "detail": ""}
+    pid: int | None = None
+    if proc_file.exists():
+        try:
+            pid = int(proc_file.read_text().strip())
+        except Exception:
+            pid = None
+    if pid and pid_alive(pid, use_cache=False):
+        ok = process_registry._terminate_pid(pid)
+        if ok:
+            result["killed"] = True
+            result["pid"] = pid
+            result["detail"] = f"Pohon proses {pid} dibersihkan."
+    # Tandai task killed bila masih berjalan (anti re-claim tak terbatas)
+    task = read_task(task_id)
+    if task and task.get("status") in ("dispatched", "in_progress"):
+        task["status"] = "killed"
+        task["completed_at"] = datetime.now().isoformat()
+        task["result"] = f"Killed via kill_task (pid {pid or '?'})"
+        write_task_atomic(task)
+    remove_task_proc(task_id, pid)
+    return result
+
+
+def stop_worker_instance(worker_id: str | None = None) -> dict:
+    """Stop instance worker (baca worker*.lock) + bersih dari registry."""
+    import process_registry
+    lock = Path(get_tasks_dir()) / (f"worker-{worker_id}.lock" if worker_id else "worker.lock")
+    result = {"worker": worker_id or "default", "stopped": False, "detail": ""}
+    if lock.exists():
+        try:
+            pid = int(lock.read_text().strip())
+        except Exception:
+            pid = None
+        if pid and pid_alive(pid, use_cache=False):
+            if process_registry._terminate_pid(pid):
+                result["stopped"] = True
+                result["detail"] = f"Worker pid {pid} dihentikan."
+        lock.unlink(missing_ok=True)
+        # Registry: buang record + lock-nya (bukan zombie)
+        process_registry._remove_record(pid or 0)
+    # Registry: pastikan lock worker lain tak tertinggal
+    process_registry.clean_dead_worker_locks()
+    return result
+
+
+def stop_all_bridge_processes() -> dict:
+    """Stop SEMUA proses bridge terdaftar (worker + agent) sekarang.
+    Untuk shutdown darurat / anti CPU-memori penuh."""
+    import process_registry
+    stopped_workers = process_registry.stop_all_workers()
+    stopped_agents: list[dict] = []
+    for rec in process_registry._all_records():
+        if rec.get("kind") == "agent":
+            pid = int(rec.get("pid", 0))
+            if pid and pid_alive(pid, use_cache=False):
+                if process_registry._terminate_pid(pid):
+                    process_registry._remove_record(pid)
+                    stopped_agents.append({"pid": pid, "tag": rec.get("tag", ""), "owner": rec.get("owner", "")})
+    return {
+        "stopped_workers": stopped_workers,
+        "stopped_agents": stopped_agents,
+        "total": len(stopped_workers) + len(stopped_agents),
+    }
+
+
 def claim_task(task_id: str, owner: str) -> bool:
     """Klaim task secara atomik (O_CREAT|O_EXCL) agar tidak 2 worker sama task.
 
@@ -449,23 +644,41 @@ def release_claim(task_id: str, owner: str | None = None) -> None:
         pass
 
 
-def pid_alive(pid: int) -> bool:
-    """Cek apakah process masih hidup (Windows & POSIX)."""
+def pid_alive(pid: int, use_cache: bool = True) -> bool:
+    """Cek apakah process masih hidup (Windows & POSIX).
+
+    Hasil di-cache OAA_PID_ALIVE_TTL detik (default 2) karena pengecekan
+    ini dipanggil tiap poll per klaim/lock: tanpa cache tiap 3 detik bridge
+    spawn 'tasklist' baru — CPU/IO sia-sia. use_cache=False memaksa cek
+    segar (untuk kill yang butuh kepastian).
+    """
+    pid = int(pid)
+    if use_cache and _PID_ALIVE_TTL > 0:
+        hit = _PID_ALIVE_CACHE.get(pid)
+        if hit and (time.monotonic() - hit[1]) < _PID_ALIVE_TTL:
+            return hit[0]
+    alive: bool
     try:
-        if int(pid) == os.getpid():
-            return True
-        if os.name == "nt":
+        if pid == os.getpid():
+            alive = True
+        elif os.name == "nt":
             res = subprocess.run(
                 ["tasklist", "/fi", f"pid eq {pid}"],
                 capture_output=True, text=True, timeout=10,
             )
-            return str(pid) in res.stdout
-        os.kill(int(pid), 0)
-        return True
+            alive = str(pid) in res.stdout
+        else:
+            os.kill(pid, 0)
+            alive = True
     except ProcessLookupError:
-        return False
+        alive = False
     except Exception:
-        return False
+        alive = False
+    if _PID_ALIVE_TTL > 0:
+        _PID_ALIVE_CACHE[pid] = (alive, time.monotonic())
+        if len(_PID_ALIVE_CACHE) > 512:
+            _PID_ALIVE_CACHE.clear()
+    return alive
 
 
 CLAIM_STALE_TIMEOUT = int(os.environ.get("CLAIM_STALE_TIMEOUT", str(STALE_TASK_TIMEOUT)))

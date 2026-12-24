@@ -373,20 +373,24 @@ class TestCallAIAgentForFix:
     def test_opencode_agent_called(self):
         with patch.dict(os.environ, {"AI_AGENT": "opencode"}):
             worker = reload_worker("opencode")
-            with patch.object(worker.subprocess, "run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout='{"patch": "", "explanation": "AI fix", "commands": []}')
+            fake_proc = MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = ('{"patch": "", "explanation": "AI fix", "commands": []}', "")
+            with patch.object(worker, "spawn_tracked", return_value=fake_proc) as mock_spawn:
                 task = {"error": "test error", "file": "test.py", "context": ""}
                 content = "print('hello')"
                 result = worker.call_ai_agent_for_fix(task, content)
         assert result is not None
         assert result["explanation"] == "AI fix"
-        mock_run.assert_called_once()
+        mock_spawn.assert_called_once()
 
     def test_claude_agent_called(self):
         with patch.dict(os.environ, {"AI_AGENT": "claude"}):
             worker = reload_worker("claude")
-            with patch.object(worker.subprocess, "run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout='{"patch": "", "explanation": "Claude fix", "commands": []}')
+            fake_proc = MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = ('{"patch": "", "explanation": "Claude fix", "commands": []}', "")
+            with patch.object(worker, "spawn_tracked", return_value=fake_proc):
                 task = {"error": "test error", "file": "test.py", "context": ""}
                 content = "print('hello')"
                 result = worker.call_ai_agent_for_fix(task, content)
@@ -396,8 +400,10 @@ class TestCallAIAgentForFix:
     def test_gemini_agent_called(self):
         with patch.dict(os.environ, {"AI_AGENT": "gemini"}):
             worker = reload_worker("gemini")
-            with patch.object(worker.subprocess, "run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout='{"patch": "", "explanation": "Gemini fix", "commands": []}')
+            fake_proc = MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = ('{"patch": "", "explanation": "Gemini fix", "commands": []}', "")
+            with patch.object(worker, "spawn_tracked", return_value=fake_proc):
                 task = {"error": "test error", "file": "test.py", "context": ""}
                 content = "print('hello')"
                 result = worker.call_ai_agent_for_fix(task, content)
@@ -407,39 +413,61 @@ class TestCallAIAgentForFix:
     def test_codex_agent_called(self):
         with patch.dict(os.environ, {"AI_AGENT": "codex"}):
             worker = reload_worker("codex")
-            with patch.object(worker.subprocess, "run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout='{"patch": "", "explanation": "Codex fix", "commands": []}')
+            fake_proc = MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = ('{"patch": "", "explanation": "Codex fix", "commands": []}', "")
+            with patch.object(worker, "spawn_tracked", return_value=fake_proc):
                 task = {"error": "test error", "file": "test.py", "context": ""}
                 content = "print('hello')"
                 result = worker.call_ai_agent_for_fix(task, content)
         assert result is not None
         assert result["explanation"] == "Codex fix"
 
-    @patch("worker.subprocess.run")
-    def test_ai_agent_failure_returns_none(self, mock_run):
-        mock_run.side_effect = Exception("Agent failed")
+    def test_ai_agent_timeout_kills_tree(self):
+        """Timeout CLI agent: pohon proses dibersihkan, hasil None (anti yatim)."""
+        import subprocess as _sp
         with patch.dict(os.environ, {"AI_AGENT": "opencode"}):
             worker = reload_worker("opencode")
-            task = {"error": "test error", "file": "test.py", "context": ""}
-            content = "print('hello')"
-            result = worker.call_ai_agent_for_fix(task, content)
+            fake_proc = MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.side_effect = _sp.TimeoutExpired("agy", 1)
+            with patch.object(worker, "spawn_tracked", return_value=fake_proc):
+                with patch.object(worker, "kill_process_tree", return_value=True) as mock_kill:
+                    with patch.object(worker, "CLI_AGENT_TIMEOUT", 1):
+                        task = {"error": "test error", "file": "test.py", "context": ""}
+                        content = "print('hello')"
+                        result = worker.call_ai_agent_for_fix(task, content)
+        assert result is None
+        mock_kill.assert_called_once_with(fake_proc, force=True)
+
+    def test_ai_agent_failure_returns_none(self):
+        with patch.dict(os.environ, {"AI_AGENT": "opencode"}):
+            worker = reload_worker("opencode")
+            with patch.object(worker, "spawn_tracked", side_effect=Exception("Agent failed")):
+                task = {"error": "test error", "file": "test.py", "context": ""}
+                content = "print('hello')"
+                result = worker.call_ai_agent_for_fix(task, content)
         assert result is None
 
-    @patch("worker.subprocess.run")
-    def test_ai_agent_invalid_json_returns_none(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="not valid json")
+    def test_ai_agent_invalid_json_returns_none(self):
         with patch.dict(os.environ, {"AI_AGENT": "opencode"}):
             worker = reload_worker("opencode")
-            task = {"error": "test error", "file": "test.py", "context": ""}
-            content = "print('hello')"
-            result = worker.call_ai_agent_for_fix(task, content)
+            fake_proc = MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = ("not valid json", "")
+            with patch.object(worker, "spawn_tracked", return_value=fake_proc):
+                task = {"error": "test error", "file": "test.py", "context": ""}
+                content = "print('hello')"
+                result = worker.call_ai_agent_for_fix(task, content)
         assert result is None
 
     def test_ai_agent_extracts_json_from_markdown(self):
         with patch.dict(os.environ, {"AI_AGENT": "opencode"}):
             worker = reload_worker("opencode")
-            with patch.object(worker.subprocess, "run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout='```json\n{"patch": "diff", "explanation": "Fix", "commands": []}\n```')
+            fake_proc = MagicMock()
+            fake_proc.returncode = 0
+            fake_proc.communicate.return_value = ('```json\n{"patch": "diff", "explanation": "Fix", "commands": []}\n```', "")
+            with patch.object(worker, "spawn_tracked", return_value=fake_proc):
                 task = {"error": "test error", "file": "test.py", "context": ""}
                 content = "print('hello')"
                 result = worker.call_ai_agent_for_fix(task, content)

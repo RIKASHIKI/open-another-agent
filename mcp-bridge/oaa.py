@@ -19,6 +19,9 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+# Agar modul bridge (core, process_registry) ter-load apa pun cwd-nya.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 TASKS = Path(".mcp-tasks")
 POLL_INTERVAL = 2
 MAX_WAIT = 300  # detik
@@ -122,6 +125,11 @@ Contoh penggunaan:
   python oaa.py --list --status completed
   python oaa.py --agents
   python oaa.py "perbaiki error" --no-wait
+  python oaa.py --stop-idle       # stop worker idle sekarang
+  python oaa.py --stop-all        # stop semua worker terdaftar
+  python oaa.py --kill abc12345   # bunuh pohon proses yang mengerjakan task
+  python oaa.py --registry        # lihat proses bridge yang tercatat
+  python oaa.py --clean           # rekap + bersihkan lock + prune task lama
         """,
     )
     parser.add_argument("task", nargs="?", help="Deskripsi tugas / error yang ingin diperbaiki")
@@ -135,6 +143,17 @@ Contoh penggunaan:
     parser.add_argument("--filter", choices=["dispatched", "in_progress", "completed", "failed"], help="Filter status untuk --list")
     parser.add_argument("--agents", action="store_true", help="List AI agent yang terdeteksi di sistem")
     parser.add_argument("--wait", type=int, default=MAX_WAIT, help=f"Max wait seconds (default: {MAX_WAIT})")
+    # Control & cleanup proses (anti CPU/disk/memori membludak)
+    parser.add_argument("--stop-idle", action="store_true",
+                        help="Stop sekarang semua worker idle (auto-stop paksa)")
+    parser.add_argument("--stop-all", action="store_true",
+                        help="Stop semua worker terdaftar di registry")
+    parser.add_argument("--kill", metavar="ID",
+                        help="Bunuh pohon proses yang mengerjakan task ID (agent CLI/worker), task ditandai 'killed'")
+    parser.add_argument("--registry", action="store_true",
+                        help="Tampilkan registry proses bridge + status reaper")
+    parser.add_argument("--clean", action="store_true",
+                        help="Rekap proses mati, bersihkan lock zombie, prune task lama")
 
     args = parser.parse_args()
 
@@ -201,6 +220,52 @@ Contoh penggunaan:
                 print(f"\nHasil:\n{task['result'][:1000]}")
         else:
             print(f"Tugas {args.status} tidak ditemukan.")
+        sys.exit(0)
+
+    # Control & cleanup proses (registry + reaper)
+    if args.stop_idle or args.stop_all or args.kill or args.clean or args.registry:
+        import process_registry
+        if args.clean:
+            sweep = process_registry.run_sweep(force=True)
+            print(f"[OAA] Reaper: stopped={sweep.get('stopped')} reaped={sweep.get('reaped')} "
+                  f"locks_removed={sweep.get('locks_removed')} "
+                  f"pruned_tasks={sweep.get('pruned_tasks')}")
+            print(f"[OAA] Autostop: {'aktif' if sweep.get('autostop_enabled') else 'nonaktif'} "
+                  f"(idle timeout {sweep.get('idle_timeout_seconds')}s, "
+                  f"TTL task {sweep.get('task_ttl_days')} hari)")
+        if args.stop_idle:
+            stopped = process_registry.stop_idle_workers()
+            if stopped:
+                for s in stopped:
+                    print(f"[OAA] Stop worker idle: pid {s['pid']} ({s.get('tag') or 'default'}) — {s['reason']}")
+            else:
+                print("[OAA] Tidak ada worker idle yang perlu di-stop.")
+        if args.stop_all:
+            stopped = process_registry.stop_all_workers()
+            if stopped:
+                for s in stopped:
+                    print(f"[OAA] Stop worker: pid {s['pid']} ({s.get('tag') or 'default'})")
+            else:
+                print("[OAA] Tidak ada worker terdaftar untuk di-stop.")
+        if args.kill:
+            import core
+            res = core.kill_task(args.kill)
+            if res.get("killed"):
+                print(f"[OAA] Pohon proses pid {res.get('pid')} task {args.kill} di-kill. "
+                      f"Task ditandai 'killed' (tak di-ambil ulang).")
+            else:
+                print(f"[OAA] Task {args.kill} tak punya proses hidup untuk di-kill "
+                      f"(sudah selesai atau belum tercatat).")
+        if args.registry:
+            st = process_registry.registry_status()
+            print(f"[OAA] Registry proses ({len(st['processes'])} tercatat):")
+            for p in st["processes"]:
+                mark = "✅ hidup" if p["alive"] else "❌ mati"
+                idle = f", idle {int(p['idle_seconds'])}s" if p.get("idle_seconds") is not None else ""
+                print(f"  {mark} pid {p['pid']} | {p.get('kind')} | tag={p.get('tag') or '-'} | "
+                      f"owner={p.get('owner') or '-'} | spawn={str(p.get('spawned_at'))[:19]}{idle}")
+            print(f"[OAA] Autostop: {'aktif' if st['autostop_enabled'] else 'nonaktif'} "
+                  f"(idle timeout {st['idle_timeout_seconds']}s, TTL task {st['task_ttl_days']} hari)")
         sys.exit(0)
 
     # Create new task
